@@ -184,3 +184,25 @@ including `verify-release`, and verify the downloads on the actual GitHub
 Release before reporting completion. If any platform fails, fix and rerun it;
 do not silently omit Intel Mac or treat a partial desktop release as complete.
 See `apps/desktop/README.md` for the build and publication flow.
+
+## T12 学伴 MVP（`partner-dev` only）
+
+Work on the 学伴 (companion) MVP follows
+[docs-for-dev/companion/README.md](docs-for-dev/companion/README.md) — read it,
+[DESIGN.md](docs-for-dev/companion/DESIGN.md) and
+[CONTRACTS.md](docs-for-dev/companion/CONTRACTS.md) before changing
+`deeptutor/services/companion/`, `deeptutor/services/cron/`,
+`deeptutor/services/partners/` or `deeptutor/partners/channels/`. In short:
+
+- Use PRD v1 feature numbers (F1–F9). Modules: A brain (F1/F2/F8), B agreements
+  and scheduling (F3/F4/F7), C delivery (F5/F6). Edit only your module's files;
+  shared files have one owner (table in the README).
+- Cross-module calls go only through `deeptutor/services/companion/contracts.py`;
+  develop against `mocks.py`, register real providers in `providers.py`.
+- Timers only enqueue; one turn at a time per companion with user messages
+  first; the gate (cap/pause/quiet hours) runs before any LLM call; proactive
+  messages land only in the companion session with the user's actor; "do not
+  send" is a normal result.
+- Run `python -m pytest tests/services/companion` and `ruff` before pushing.
+
+This section is for the T12 feature branch; drop it when merging to `dev`.

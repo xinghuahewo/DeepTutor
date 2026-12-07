@@ -48,6 +48,8 @@ installation before deciding to reinstall it.
   catalogs and isolated provider sessions.
 - [Languages](I18N.md): interface versus reply languages, catalog rules and
   every seam a new locale must pass through.
+- [学伴 MVP (T12, `partner-dev`)](companion/README.md): module boundaries,
+  [design](companion/DESIGN.md) and [contracts](companion/CONTRACTS.md).
 - [Remote Hermes backend](remote-hermes-backend.md): gateway protocol and
   Connected Agents integration.
 - [Knowledge and settings UI audit](perf/knowledge-settings-ui.md): measured
