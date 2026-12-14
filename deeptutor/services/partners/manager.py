@@ -1198,6 +1198,8 @@ class PartnerManager:
         media: list[str] | None = None,
         on_event: Callable[[Any], Awaitable[None]] | None = None,
         session_key: str | None = None,
+        *,
+        handoff: bool = False,
     ) -> str:
         """Send a web message to a running partner and return the reply.
 
@@ -1211,6 +1213,7 @@ class PartnerManager:
 
         from deeptutor.multi_user.context import get_current_user_or_none
         from deeptutor.partners.bus.events import InboundMessage
+        from deeptutor.services.partners.runtime import PartnerTurnOptions
 
         resolved_key = (
             str(session_key).strip()
@@ -1226,7 +1229,9 @@ class PartnerManager:
             session_key_override=resolved_key,
             actor=get_current_user_or_none(),
         )
-        return await instance.runner.process_message(msg, on_event=on_event)
+        return await instance.runner.process_message(
+            msg, on_event=on_event, options=PartnerTurnOptions(handoff=handoff)
+        )
 
     async def send_group_message(
         self,
@@ -1312,6 +1317,7 @@ class PartnerManager:
         media: list[str] | None = None,
         *,
         account_id: str | None = None,
+        handoff: bool = False,
     ) -> "LiveTurn":
         """Run a new web turn, rejecting concurrent sends on the same session.
 
@@ -1343,7 +1349,9 @@ class PartnerManager:
         instance.live_turns[session_key] = turn
         try:
             turn.task = asyncio.create_task(
-                self._drive_web_turn(partner_id, session_key, content, media or [], turn),
+                self._drive_web_turn(
+                    partner_id, session_key, content, media or [], turn, handoff=handoff
+                ),
                 name=f"partner:{partner_id}:webturn",
             )
 
@@ -1407,6 +1415,8 @@ class PartnerManager:
         content: str,
         media: list[str],
         turn: "LiveTurn",
+        *,
+        handoff: bool = False,
     ) -> None:
         async def on_event(event: Any) -> None:
             turn.emit({"type": "stream_event", "event": event.to_dict()})
@@ -1418,6 +1428,7 @@ class PartnerManager:
                 session_key=session_key,
                 media=media,
                 on_event=on_event,
+                handoff=handoff,
             )
             turn.finish([{"type": "content", "content": final}, {"type": "done"}])
         except asyncio.CancelledError:
