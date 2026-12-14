@@ -1,0 +1,121 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="846" viewBox="0 0 1440 846" role="img" aria-labelledby="title desc" xml:lang="zh-CN">
+  <title id="title">M7 后台委托，任务执行时原频道仍可聊天</title>
+  <desc id="desc">从左往右读。毕设频道把整理表格的委托写入共享收件箱。任务 001 独立执行，频道可以回答其他问题，也可以给任务补充要求。任务保存结果后经同一个收件箱回信，原频道核对版本后通过 Outbox 交付。</desc>
+  <defs>
+    <style>
+      text { font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", Arial, sans-serif; fill: #152f44 }
+      .title { font-size: 38px; font-weight: 650 }
+      .intro { font-size: 21px; fill: #425e72 }
+      .meta { font-size: 18px; font-weight: 500; fill: #50687b }
+      .head { font-size: 23px; font-weight: 600 }
+      .label { font-size: 22px; font-weight: 600 }
+      .body { font-size: 19px; fill: #3c5569 }
+      .num { font: 600 17px "Helvetica Neue", Arial, sans-serif; fill: #fff; text-anchor: middle }
+      .mono { font: 600 21px Menlo, Consolas, monospace }
+      .center { text-anchor: middle }
+      .blue { fill: #19598d }
+      .amber { fill: #934513 }
+      .teal { fill: #116758 }
+      .chat { fill: #fff; stroke: #aac8e0; stroke-width: 1.5 }
+      .task { fill: #fff; stroke: #dec1a3; stroke-width: 1.5 }
+      .signal { fill: #fff; stroke: #c3d0d9; stroke-width: 1.5 }
+      .back { fill: #f2fbf7; stroke: #63aa99; stroke-width: 2 }
+      .icon { fill: none; stroke-width: 2.3; stroke-linejoin: round; stroke-linecap: round }
+      .flow { fill: none; stroke: #687f90; stroke-width: 2.2; marker-end: url(#right) }
+      .send { fill: none; stroke: #296694; stroke-width: 2.8; marker-end: url(#down) }
+      .reply { fill: none; stroke: #137660; stroke-width: 2.8; marker-end: url(#up) }
+    </style>
+    <marker id="right" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#687f90"/></marker>
+    <marker id="down" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#296694"/></marker>
+    <marker id="up" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#137660"/></marker>
+  </defs>
+
+  <rect width="1440" height="846" fill="#fff"/>
+  <text x="44" y="60" class="title">后台任务还在跑，原频道怎样继续聊天？</text>
+  <text x="1396" y="57" class="meta" text-anchor="end">DeepTutor　 /　 M7 后台委托　 /　 执行图</text>
+  <text x="46" y="105" class="intro">对话和任务各自排队，共用同一个收件箱和同一组 Worker。学伴在原频道接下工作，也在这里交付。</text>
+  <path d="M44 134H1396" stroke="#dce5eb" stroke-width="1.5"/>
+  <g>
+    <rect x="337" y="156" width="38" height="28" rx="8" fill="#286694"/>
+    <text x="356" y="176" class="num">01</text>
+    <text x="389" y="178" class="head">委托一项工作</text>
+    <rect x="708" y="156" width="38" height="28" rx="8" fill="#286694"/>
+    <text x="727" y="176" class="num">02</text>
+    <text x="760" y="178" class="head">继续聊，随时补充</text>
+    <rect x="1098" y="156" width="38" height="28" rx="8" fill="#19715f"/>
+    <text x="1117" y="176" class="num">03</text>
+    <text x="1150" y="178" class="head">结果回到原频道</text>
+  </g>
+
+  <!-- 每一行从左往右读。两条执行通道共用中间的持久化收件箱。 -->
+  <g>
+    <rect x="42" y="208" width="1356" height="180" rx="18" fill="#edf5fc"/>
+    <path class="icon" stroke="#19598d" d="M75 243h30q4 0 4 4v15q0 4-4 4H89l-10 8v-8h-4q-4 0-4-4v-15q0-4 4-4zM80 252h20M80 258h12"/>
+    <text x="70" y="309" class="head blue">频道 Lane</text>
+    <text x="70" y="341" class="body">毕设频道的对话</text>
+    <g class="center">
+      <rect x="282" y="226" width="324" height="144" rx="13" class="chat"/>
+      <text x="444" y="268" class="label blue">“帮我整理一张对照表”</text>
+      <text x="444" y="307" class="body">学伴调用 delegate_task</text>
+      <text x="444" y="337" class="body">拿到任务编号，先回复用户</text>
+      <rect x="668" y="226" width="324" height="144" rx="13" class="chat"/>
+      <text x="830" y="268" class="label blue">“今晚有什么安排？”</text>
+      <text x="830" y="304" class="body">学伴直接回答，任务继续执行</text>
+      <path d="M697 320H963" stroke="#dce7ef"/>
+      <text x="830" y="349" class="label blue">“表里再加上资料来源”</text>
+      <rect x="1054" y="226" width="324" height="144" rx="13" class="back"/>
+      <text x="1216" y="268" class="label teal">学伴交付带来源的表格</text>
+      <text x="1216" y="307" class="body">按对话顺序复核版本、组织回复</text>
+      <text x="1216" y="337" class="body">Outbox 发布到 Web，按需通知 IM</text>
+    </g>
+    <path d="M608 298H663" class="flow"/>
+    <path d="M994 298H1049" class="flow"/>
+  </g>
+
+  <g>
+    <rect x="42" y="419" width="1356" height="126" rx="18" fill="#f0f3f6"/>
+    <text x="70" y="475" class="head">共享 Inbox</text>
+    <text x="70" y="508" class="body">持久化事件与租约</text>
+    <g class="center">
+      <rect x="282" y="435" width="324" height="94" rx="13" class="signal"/>
+      <text x="444" y="473" class="mono blue">task_start</text>
+      <text x="444" y="506" class="body">任务和第一封信一起写入</text>
+      <rect x="668" y="435" width="324" height="94" rx="13" class="signal"/>
+      <text x="830" y="473" class="mono blue">task_update</text>
+      <text x="830" y="506" class="body">把“加上来源”交给任务 001</text>
+      <rect x="1054" y="435" width="324" height="94" rx="13" class="back"/>
+      <text x="1216" y="473" class="mono teal">task_completed</text>
+      <text x="1216" y="506" class="body">任务编号、结果版本与引用</text>
+    </g>
+    <path d="M444 371V431" class="send"/>
+    <path d="M830 371V431" class="send"/>
+    <path d="M1216 434V374" class="reply"/>
+  </g>
+
+  <g>
+    <rect x="42" y="576" width="1356" height="180" rx="18" fill="#fcf4e9"/>
+    <path class="icon" stroke="#934513" d="M74 615h32v27H74zM74 624h32M85 624v18M74 633h32"/>
+    <text x="70" y="678" class="head amber">任务 Lane</text>
+    <text x="70" y="710" class="body">task:001 · 对照表</text>
+    <g class="center">
+      <rect x="282" y="594" width="324" height="144" rx="13" class="task"/>
+      <text x="444" y="636" class="label amber">Worker 领取任务</text>
+      <text x="444" y="675" class="body">读取目标、材料和已有进度</text>
+      <text x="444" y="705" class="body">复用 Agent Loop 和执行工具</text>
+      <rect x="668" y="594" width="324" height="144" rx="13" class="task"/>
+      <text x="830" y="636" class="label amber">当前 Worker 读取补充</text>
+      <text x="830" y="675" class="body">下一步开始前检查取消标记</text>
+      <text x="830" y="705" class="body">执行器采用新要求，补上来源</text>
+      <rect x="1054" y="594" width="324" height="144" rx="13" class="task"/>
+      <text x="1216" y="636" class="label amber">保存结果，写回信</text>
+      <text x="1216" y="675" class="body">复核租约、版本与取消状态</text>
+      <text x="1216" y="705" class="body">结果、回信和执行确认一起提交</text>
+    </g>
+    <path d="M608 666H663" class="flow"/>
+    <path d="M994 666H1049" class="flow"/>
+    <path d="M444 530V590" class="send"/>
+    <path d="M830 530V590" class="send"/>
+    <path d="M1216 593V533" class="reply"/>
+  </g>
+  <text x="46" y="809" class="intro">topic 决定任务属于哪个频道，lane_key 决定哪些工作依次执行。每项任务只占自己的 Lane。</text>
+</svg>

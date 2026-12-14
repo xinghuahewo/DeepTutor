@@ -30,7 +30,18 @@ def _day(now: int, name: str) -> tuple[int, int]:
 _COUNT = (
     "SELECT COUNT(*) FROM outbox WHERE user_id=? AND companion_id=?"
     " AND web_at_ms>=? AND web_at_ms<?"
+    " AND NOT EXISTS (SELECT 1 FROM events e WHERE e.event_id=outbox.event_id AND e.trigger_type='task_completed')"
 )
+
+
+def _in_workspace(conn, event_id, workspace_id):
+    return (
+        conn.execute(
+            "SELECT 1 FROM background_tasks WHERE reply_event=? AND workspace_id=?",
+            (event_id, workspace_id),
+        ).fetchone()
+        is not None
+    )
 
 
 class CompanionDeliveryService:
@@ -175,6 +186,10 @@ class CompanionDeliveryService:
             if (
                 not info
                 or info.user_id != user_id
+                or (
+                    row["trigger_type"] == "task_completed"
+                    and not _in_workspace(conn, row["event_id"], info.workspace_id)
+                )
                 or not target
                 or target != row["recipient"]
                 or not conn.execute(
@@ -246,7 +261,8 @@ class CompanionDeliveryService:
                 and event.turn_done
                 and event.user_id == actor.id
                 and event.companion_id == companion_id
-                and event.trigger_type in {"agreement_due", "follow_up_due", "heartbeat_due"}
+                and event.trigger_type
+                in {"agreement_due", "follow_up_due", "heartbeat_due", "task_completed"}
                 and delivery_message_id(event.event_id) == message_id
                 and queue.owns_current(conn, event)
             ):
@@ -264,10 +280,14 @@ class CompanionDeliveryService:
                 not event
                 or row["event_id"] != event.event_id
                 or row["topic"] != event.topic
+                or (
+                    trigger_type == "task_completed"
+                    and not _in_workspace(conn, event.event_id, info.workspace_id)
+                )
                 or not queue.owns_current(conn, event)
             ):
                 return DeliveryResult(False, "failed_fallback_web", error_code="superseded")
-            if (
+            if event.trigger_type != "task_completed" and (
                 conn.execute(
                     _COUNT, (actor.id, companion_id, *_day(now, timezone_name))
                 ).fetchone()[0]
@@ -278,6 +298,15 @@ class CompanionDeliveryService:
                 event.topic, from_message_id=event.payload["source_message_id"]
             ):
                 return DeliveryResult(False, "failed_fallback_web", error_code="source_unavailable")
+            attachments = []
+            if trigger_type == "task_completed":
+                from deeptutor.services.companion.tasks import result_files
+
+                saved = conn.execute(
+                    "SELECT progress_json FROM background_tasks WHERE reply_event=?",
+                    (event.event_id,),
+                ).fetchone()
+                attachments = result_files(saved)
             previous = history.project_turn(
                 event.topic,
                 message_id,
@@ -286,6 +315,7 @@ class CompanionDeliveryService:
                         "role": "assistant",
                         "content": content,
                         "channel": "web",
+                        **({"attachments": attachments} if attachments else {}),
                         "metadata": {
                             "proactive": True,
                             "web_at_ms": now,

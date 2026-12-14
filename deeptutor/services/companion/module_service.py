@@ -20,12 +20,17 @@ _task: asyncio.Task | None = None
 def create_scheduler(**options) -> CompanionRuntime:
     from deeptutor.services.companion import providers
     from deeptutor.services.partners.companion_delivery import CompanionDeliveryService
-    from deeptutor.services.partners.companion_runtime import generate_candidate, recover_user
+    from deeptutor.services.partners.companion_runtime import (
+        generate_candidate,
+        recover_user,
+        run_task,
+    )
 
     default_delivery = "delivery" not in options
     if default_delivery:
         options["delivery"] = lambda: providers.get_delivery(scheduler=scheduler)
     options.setdefault("candidate", generate_candidate)
+    options.setdefault("task_runner", run_task)
     scheduler = CompanionRuntime(
         CompanionStore(companion_db_path()),
         PartnerCompanionDirectory(),

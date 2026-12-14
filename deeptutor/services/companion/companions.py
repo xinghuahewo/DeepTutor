@@ -24,6 +24,7 @@ class CompanionInfo:
     companion_id: str
     user_id: str
     daily_cap: int = DEFAULT_DISTURBANCE_CAP
+    workspace_id: str = ""
 
 
 class CompanionDirectory(Protocol):
@@ -50,6 +51,7 @@ class PartnerCompanionDirectory:
             companion_id=partner_id,
             user_id=str(getattr(config, "owner_id", "") or ""),
             daily_cap=cap,
+            workspace_id=str(getattr(config, "workspace_id", "") or ""),
         )
 
     def get(self, companion_id: str) -> CompanionInfo | None:

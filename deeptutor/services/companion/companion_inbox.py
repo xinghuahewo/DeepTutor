@@ -41,6 +41,11 @@ class CompanionInbox(EventQueue):
         " WHERE user_id=events.user_id AND companion_id=events.companion_id AND topic=events.topic),0)"
         " AND NOT EXISTS (SELECT 1 FROM settings s WHERE s.companion_id=events.companion_id AND s.paused=1)))"
         " AND (trigger_type!='follow_up_due' OR " + VALID_FOLLOW_UP + ")"
+        " AND (trigger_type!='task_completed' OR EXISTS (SELECT 1 FROM background_tasks b"
+        " WHERE b.reply_event=events.event_id AND b.user_id=events.user_id"
+        " AND b.companion_id=events.companion_id AND b.topic=events.topic"
+        " AND b.revision=json_extract(events.payload_json,'$.revision')"
+        " AND b.status IN ('completed','failed')))"
     )
 
     @property
@@ -84,7 +89,7 @@ class CompanionInbox(EventQueue):
         """已发布的跟进沿用发布时的输入版本，重试通知前再次核对授权。"""
         current = (
             self._FRESH
-            if trigger_type in {"heartbeat_due", "follow_up_due"}
+            if trigger_type in {"heartbeat_due", "follow_up_due", "task_completed"}
             else self._TIMER_CURRENT
         )
         return bool(
@@ -164,12 +169,13 @@ class CompanionInbox(EventQueue):
             ).fetchall()
             conn.executemany("DELETE FROM outbox WHERE event_id=? AND web_at_ms IS NULL", stale)
             conn.execute(
-                "INSERT INTO events (event_id,user_id,companion_id,topic,kind,trigger_type,priority,"
+                "INSERT INTO events (event_id,user_id,companion_id,topic,lane_key,kind,trigger_type,priority,"
                 " prompt,scheduled_at_ms,not_before_ms,created_at_ms,input_version,channel,session_key,payload_json,reserved_until_ms)"
-                " VALUES (?,?,?,?,'user_message','user_message',?,?,?,?,?,?,?,?,?,?)",
+                " VALUES (?,?,?,?,?,'user_message','user_message',?,?,?,?,?,?,?,?,?,?)",
                 (
                     event_id,
                     *scope,
+                    f"channel:{topic}",
                     0,
                     content,
                     now,
@@ -292,7 +298,8 @@ class CompanionInbox(EventQueue):
             )
             if (
                 changed
-                and event.trigger_type in {"agreement_due", "follow_up_due", "heartbeat_due"}
+                and event.trigger_type
+                in {"agreement_due", "follow_up_due", "heartbeat_due", "task_completed"}
                 and content
             ):
                 if follow_up and event.trigger_type == "agreement_due":
@@ -321,6 +328,9 @@ class CompanionInbox(EventQueue):
             " AND events.status='running' AND lease_until_ms<=?",
             (now,),
         ).rowcount
+        from .tasks import recover_tasks
+
+        recover_tasks(conn, now)
         return published + EventQueue._recover(conn, now)
 
     # ── settings ────────────────────────────────────────────────────
