@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass
 import hashlib
 import json
@@ -270,8 +270,9 @@ class EventQueue:
         message_id: str = "",
         delivery_status: str = "",
         require_current: bool = False,
+        conn: sqlite3.Connection | None = None,
     ) -> bool:
-        with self._store.tx() as conn:
+        with nullcontext(conn) if conn is not None else self._store.tx() as conn:
             now = self._now_ms()
             changed = conn.execute(
                 "UPDATE events SET status=?,detail=?,message_id=?,delivery_status=?,finished_at_ms=?,"

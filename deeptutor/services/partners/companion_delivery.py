@@ -246,7 +246,7 @@ class CompanionDeliveryService:
                 and event.turn_done
                 and event.user_id == actor.id
                 and event.companion_id == companion_id
-                and event.trigger_type in {"agreement_due", "follow_up_due"}
+                and event.trigger_type in {"agreement_due", "follow_up_due", "heartbeat_due"}
                 and delivery_message_id(event.event_id) == message_id
                 and queue.owns_current(conn, event)
             ):

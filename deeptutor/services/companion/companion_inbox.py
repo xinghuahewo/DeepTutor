@@ -9,6 +9,7 @@ import sqlite3
 from typing import Any
 
 from deeptutor.services.companion.agreements import agreement_id_for
+from deeptutor.services.companion.attention import VALID_ATTENTION
 from deeptutor.services.companion.channels import Channels
 from deeptutor.services.companion.contracts import (
     COMPANION_SESSION_KEY,
@@ -35,12 +36,22 @@ def _message_key(*parts: str) -> str:
 
 class CompanionInbox(EventQueue):
     # 和结果写入共用同一条 UPDATE，避免检查后用户刚好插话或暂停。
-    _FRESH = EventQueue._FRESH + (
-        " AND (trigger_type NOT IN ('agreement_due','follow_up_due') OR (input_version=COALESCE((SELECT version FROM topic_versions"
+    _CURRENT = EventQueue._FRESH + (
+        " AND (trigger_type NOT IN ('agreement_due','follow_up_due','heartbeat_due') OR (input_version=COALESCE((SELECT version FROM topic_versions"
         " WHERE user_id=events.user_id AND companion_id=events.companion_id AND topic=events.topic),0)"
         " AND NOT EXISTS (SELECT 1 FROM settings s WHERE s.companion_id=events.companion_id AND s.paused=1)))"
         " AND (trigger_type!='follow_up_due' OR " + VALID_FOLLOW_UP + ")"
     )
+
+    @property
+    def _FRESH(self) -> str:
+        # 由服务端时钟生成，和队列续租、提交使用同一时基。
+        return (
+            self._CURRENT
+            + " AND (trigger_type!='heartbeat_due' OR "
+            + VALID_ATTENTION.format(now=int(self._now_ms()))
+            + ")"
+        )
 
     @staticmethod
     def _public_row(row: dict[str, Any]) -> dict[str, Any]:
@@ -71,7 +82,11 @@ class CompanionInbox(EventQueue):
 
     def can_notify(self, conn: sqlite3.Connection, event_id: str, trigger_type: str) -> bool:
         """已发布的跟进沿用发布时的输入版本，重试通知前再次核对授权。"""
-        current = self._FRESH if trigger_type == "follow_up_due" else self._TIMER_CURRENT
+        current = (
+            self._FRESH
+            if trigger_type in {"heartbeat_due", "follow_up_due"}
+            else self._TIMER_CURRENT
+        )
         return bool(
             conn.execute("SELECT 1 FROM events WHERE event_id=?" + current, (event_id,)).fetchone()
         )
@@ -140,7 +155,8 @@ class CompanionInbox(EventQueue):
             stale = conn.execute(
                 "UPDATE events SET turn_content=NULL,detail='',"
                 " status=CASE WHEN status='turn_done' THEN 'pending' ELSE status END"
-                " WHERE user_id=? AND companion_id=? AND topic=? AND trigger_type='follow_up_due'"
+                " WHERE user_id=? AND companion_id=? AND topic=? AND (trigger_type IN ('follow_up_due','heartbeat_due')"
+                " OR (trigger_type='agreement_due' AND json_extract(payload_json,'$.delivery')='conditional'))"
                 " AND status IN ('running','turn_done') AND turn_content IS NOT NULL"
                 " AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.event_id=events.event_id AND o.web_at_ms IS NOT NULL)"
                 " RETURNING event_id",
@@ -274,7 +290,11 @@ class CompanionInbox(EventQueue):
                     ),
                 ).rowcount
             )
-            if changed and event.trigger_type in {"agreement_due", "follow_up_due"} and content:
+            if (
+                changed
+                and event.trigger_type in {"agreement_due", "follow_up_due", "heartbeat_due"}
+                and content
+            ):
                 if follow_up and event.trigger_type == "agreement_due":
                     FollowUpService.save(conn, event, follow_up)
                 self.enqueue_delivery(conn, event)
