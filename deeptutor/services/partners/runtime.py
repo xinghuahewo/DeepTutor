@@ -39,7 +39,7 @@ from deeptutor.partners.bus.queue import MessageBus
 from deeptutor.partners.helpers import detect_image_mime
 from deeptutor.services.companion.contracts import COMPANION_SESSION_KEY, LearningSnapshot, Trigger
 from deeptutor.services.companion.personas import SOUL_ORIGIN_TYPE
-from deeptutor.services.partners.commands import PartnerCommandHandler
+from deeptutor.services.partners.commands import PartnerCommandHandler, looks_like_partner_command
 from deeptutor.services.partners.interaction import (
     actor_for_account,
     build_partner_turn_context,
@@ -112,6 +112,8 @@ class PartnerTurnOptions:
     capture_events: bool = True
     handoff: bool = False
     companion: PartnerScope | None = None
+    drain_user_inputs: Callable[[], list[dict[str, Any]]] | None = None
+    can_retry: Callable[[], bool] | None = None
 
 
 def _format_tool_hint(tool_name: str, args: Any) -> str:
@@ -219,6 +221,16 @@ class PartnerRunner:
         msg.metadata = dict(msg.metadata or {})
         activity_id = uuid.uuid4().hex
         msg.metadata["_web_activity_id"] = activity_id
+        if self._is_companion and not looks_like_partner_command(msg.content):
+            from deeptutor.services.partners.companion_runtime import admit
+
+            try:
+                scope = self._companion_scope(msg)
+                if scope and not admit(msg, scope).created:
+                    return
+            except (PermissionError, ValueError):
+                logger.warning("Rejected private message on %s", msg.channel)
+                return
         await self._emit_channel_activity(
             msg,
             {
@@ -328,6 +340,22 @@ class PartnerRunner:
         user_id = linked_user_id(self.partner_id, msg.channel, msg.sender_id)
         if user_id:
             msg.actor = actor_for_account(user_id)
+            if (
+                self._is_companion
+                and msg.channel == "feishu"
+                and msg.actor is not None
+                and user_id == self.config.owner_id
+                and not self._link_request(msg)
+            ):
+                from .companion_delivery import get_companion_delivery_service
+
+                target = get_companion_delivery_service().selected_recipient(
+                    self.partner_id, user_id
+                )
+                if target == msg.sender_id:
+                    msg.session_key_override = COMPANION_SESSION_KEY
+                elif msg.session_key_override == COMPANION_SESSION_KEY:
+                    msg.actor = None
 
     @property
     def _is_companion(self) -> bool:
@@ -381,12 +409,15 @@ class PartnerRunner:
         return None if msg.channel == "web_group" else scope
 
     def _verified_scope(self, actor: CurrentUser, session_key: str) -> PartnerScope:
-        from deeptutor.services.companion.identities import get_companion
+        from deeptutor.services.companion.identities import CompanionError, get_companion
 
         if not self._is_companion or actor.id != self.config.owner_id:
             raise PermissionError("A private companion requires its owner's account.")
-        with user_context(actor):
-            identity = get_companion(actor)
+        try:
+            with user_context(actor):
+                identity = get_companion(actor)
+        except CompanionError as exc:
+            raise PermissionError("The private companion is unavailable.") from exc
         if (
             identity is None
             or identity.partner_id != self.partner_id
@@ -438,6 +469,14 @@ class PartnerRunner:
         )
         session_key = msg.session_key
         store = self._store_for(msg)
+        if (
+            options.companion
+            and options.persist
+            and not (options.allow_commands and looks_like_partner_command(msg.content))
+        ):
+            from deeptutor.services.partners.companion_runtime import submit_user
+
+            return await submit_user(self, msg, options, on_event, delivery_meta)
         async with self._lock_for(session_key, actor_id=personal_actor_id(msg.actor)):
             if options.allow_commands:
                 command = PartnerCommandHandler(
@@ -459,53 +498,60 @@ class PartnerRunner:
                 options=options,
             )
             if options.persist:
-                activity_id = str((msg.metadata or {}).get("_web_activity_id") or "").strip()
-                activity_meta = {"activity_id": activity_id} if activity_id else None
-                inbound_meta = msg.metadata or {}
-                store.append(
-                    session_key,
-                    "user",
-                    msg.content,
-                    channel=msg.channel,
-                    sender_id=msg.sender_id,
-                    chat_id=msg.chat_id,
-                    scope=conversation_scope(
-                        msg.channel,
-                        str(
-                            inbound_meta.get("chat_type") or inbound_meta.get("channel_type") or ""
-                        ),
-                    ),
-                    metadata=(
-                        {
-                            **(activity_meta or {}),
-                            "scheduled_description": inbound_meta["_scheduled_description"],
-                            "scheduled_job_id": inbound_meta["_cron_job_id"],
-                        }
-                        if inbound_meta.get("_cron_job_id")
-                        and "_scheduled_description" in inbound_meta
-                        else activity_meta
-                    ),
-                    attachments=list(inbound_meta.get("_attachment_records") or []),
-                )
-                if final:
-                    store.append(
-                        session_key,
-                        "assistant",
-                        final,
-                        channel=msg.channel,
-                        metadata={
-                            **(activity_meta or {}),
-                            **(
-                                {"model_turn": inbound_meta["_model_turn"]}
-                                if inbound_meta.get("_model_turn")
-                                else {}
-                            ),
-                        }
-                        or None,
-                        events=turn_events or None,
-                        attachments=generated_attachments or None,
-                    )
+                for record in self.history_records(msg, final, turn_events, generated_attachments):
+                    store.append(session_key, **record)
             return final
+
+    @staticmethod
+    def history_records(
+        msg: InboundMessage, final: str, turn_events: list, generated_attachments: list
+    ) -> list[dict[str, Any]]:
+        activity_id = str((msg.metadata or {}).get("_web_activity_id") or "").strip()
+        activity_meta = {"activity_id": activity_id} if activity_id else None
+        inbound_meta = msg.metadata or {}
+        records = [
+            dict(
+                role="user",
+                content=msg.content,
+                channel=msg.channel,
+                sender_id=msg.sender_id,
+                chat_id=msg.chat_id,
+                scope=conversation_scope(
+                    msg.channel,
+                    str(inbound_meta.get("chat_type") or inbound_meta.get("channel_type") or ""),
+                ),
+                metadata=(
+                    {
+                        **(activity_meta or {}),
+                        "scheduled_description": inbound_meta["_scheduled_description"],
+                        "scheduled_job_id": inbound_meta["_cron_job_id"],
+                    }
+                    if inbound_meta.get("_cron_job_id") and "_scheduled_description" in inbound_meta
+                    else activity_meta
+                ),
+                attachments=list(inbound_meta.get("_attachment_records") or []),
+            )
+        ]
+        if final:
+            records.append(
+                dict(
+                    role="assistant",
+                    content=final,
+                    channel=msg.channel,
+                    metadata={
+                        **(activity_meta or {}),
+                        **(
+                            {"model_turn": inbound_meta["_model_turn"]}
+                            if inbound_meta.get("_model_turn")
+                            else {}
+                        ),
+                    }
+                    or None,
+                    events=turn_events or None,
+                    attachments=generated_attachments or None,
+                )
+            )
+        return records
 
     async def run_proactive(
         self,
@@ -536,7 +582,10 @@ class PartnerRunner:
             check = ProactiveCheck(trigger, snapshot or get_learning_snapshot(actor.id), is_current)
             options = PartnerTurnOptions(
                 companion=replace(scope, proactive=check),
-                conversation_history=store.conversation_history(scope.session_key),
+                # 到期时使用约定和当前学习快照。用户回复时再加载主会话历史。
+                conversation_history=[]
+                if trigger.agreement_id
+                else store.conversation_history(scope.session_key),
                 persist=False,
                 capture_events=False,
                 allow_commands=False,
@@ -588,7 +637,13 @@ class PartnerRunner:
             delivery_meta=delivery_meta,
             options=options,
         )
-        if not final_text and errors and backup and backup != primary:
+        if (
+            not final_text
+            and errors
+            and backup
+            and backup != primary
+            and (not options or not options.can_retry or options.can_retry())
+        ):
             logger.warning(
                 "Partner %s turn failed on primary model (%s); retrying with backup",
                 self.partner_id,
@@ -606,6 +661,8 @@ class PartnerRunner:
             )
 
         if not final_text and errors:
+            if options and options.companion:
+                raise RuntimeError(errors[-1])
             final_text = f"Sorry, the turn failed: {errors[-1]}"
         return final_text, events, generated_attachments
 
@@ -928,7 +985,7 @@ class PartnerRunner:
         channel_meta: dict[str, Any] = {}
         for key, value in (msg.metadata or {}).items():
             key_text = str(key)
-            if key_text.startswith("_"):
+            if key_text.startswith("_") or key_text == "client_submission_id":
                 continue
             try:
                 json.dumps(value)
@@ -1006,6 +1063,7 @@ class PartnerRunner:
             runtime=TurnRuntimeContext(
                 workspace=workspace_runtime,
                 private_events=proactive,
+                drain_user_inputs=options.drain_user_inputs,
                 model_history=store.model_history(session_key)
                 if options.conversation_history is None
                 else None,

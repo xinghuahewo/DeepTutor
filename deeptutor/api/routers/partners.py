@@ -36,6 +36,7 @@ from deeptutor.multi_user.partner_access import (
 from deeptutor.partners.config.paths import get_partner_media_dir
 from deeptutor.partners.helpers import safe_filename
 from deeptutor.runtime.coordination import BackgroundCommandKind
+from deeptutor.services.companion.contracts import COMPANION_SESSION_KEY
 from deeptutor.services.i18n import t
 from deeptutor.services.partners import (
     get_partner_manager,
@@ -300,6 +301,7 @@ class ChatMessageRequest(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
     content: str = ""
+    client_submission_id: str | None = Field(default=None, min_length=1, max_length=256)
     session_id: str | None = None
     session_key: str | None = None
     chat_id: str | None = None
@@ -1008,6 +1010,7 @@ def _stopped_partner_dict(
         "color": cfg.color,
         "avatar": cfg.avatar,
         "soul_origin": cfg.soul_origin,
+        "is_companion": cfg.is_companion,
         "enabled_tools": cfg.enabled_tools,
         "builtin_tools": cfg.builtin_tools,
         "mcp_tools": cfg.mcp_tools,
@@ -1723,18 +1726,22 @@ def _sse(event: str, payload: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False, default=str)}\n\n"
 
 
-def _resolve_http_session(payload: ChatMessageRequest) -> tuple[str, str]:
+def _resolve_http_session(payload: ChatMessageRequest, *, private: bool = False) -> tuple[str, str]:
     explicit_session = (payload.session_id or "").strip()
     explicit_chat = (payload.chat_id or "").strip()
     if explicit_session:
         return explicit_session, explicit_chat or explicit_session
     if explicit_chat:
         return explicit_chat, explicit_chat
-    session_id = uuid4().hex
+    if private and not payload.session_key:
+        payload.session_key = COMPANION_SESSION_KEY
+    session_id = payload.session_key if private else uuid4().hex
     return session_id, session_id
 
 
 def _assert_selected_web_session(partner_id: str, account_id: str, session_key: str) -> None:
+    if get_partner_manager().is_companion_main(partner_id, session_key):
+        return
     state = get_web_continuity(partner_id, account_id)
     if state["enabled"] and state["session_key"] != validate_session_key(session_key):
         raise PartnerStaleSessionError(str(state["session_key"]))
@@ -1825,10 +1832,10 @@ async def partner_chat_http(partner_id: str, payload: ChatMessageRequest) -> dic
     if not content and media_paths:
         content = _default_attachment_prompt(payload.attachments)
     mgr = get_partner_manager()
-    session_id, chat_id = _resolve_http_session(payload)
+    session_id, chat_id = _resolve_http_session(payload, private=mgr.supports_steering(partner_id))
     try:
         lock = (
-            mgr.web_session_idle_lock(partner_id, payload.session_key)
+            mgr.web_submission_lock(partner_id, payload.session_key, content)
             if payload.session_key
             else nullcontext()
         )
@@ -1841,6 +1848,7 @@ async def partner_chat_http(partner_id: str, payload: ChatMessageRequest) -> dic
                 chat_id=chat_id,
                 session_id=session_id,
                 media=media_paths,
+                client_submission_id=payload.client_submission_id,
                 session_key=payload.session_key,
             )
     except PartnerStaleSessionError as exc:
@@ -1850,7 +1858,9 @@ async def partner_chat_http(partner_id: str, payload: ChatMessageRequest) -> dic
         ) from None
     except PartnerTurnBusyError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from None
-    except RuntimeError as exc:
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from None
+    except (ValueError, RuntimeError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
     return {
         "partner_id": partner_id,
@@ -1874,7 +1884,7 @@ async def _partner_chat_stream(
     media_paths = _materialize_partner_attachments(partner_id, payload.attachments)
     if not content and media_paths:
         content = _default_attachment_prompt(payload.attachments)
-    session_id, chat_id = _resolve_http_session(payload)
+    session_id, chat_id = _resolve_http_session(payload, private=mgr.supports_steering(partner_id))
     queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
     done = asyncio.Event()
     holder: dict[str, Any] = {}
@@ -1886,7 +1896,7 @@ async def _partner_chat_stream(
     async def run() -> None:
         try:
             lock = (
-                mgr.web_session_idle_lock(partner_id, payload.session_key)
+                mgr.web_submission_lock(partner_id, payload.session_key, content)
                 if payload.session_key
                 else nullcontext()
             )
@@ -1899,6 +1909,7 @@ async def _partner_chat_stream(
                     chat_id=chat_id,
                     session_id=session_id,
                     media=media_paths,
+                    client_submission_id=payload.client_submission_id,
                     on_event=on_event,
                     session_key=payload.session_key,
                 )
@@ -1997,7 +2008,10 @@ async def partner_chat_ws(ws: WebSocket, partner_id: str):
         await ws.close(code=code, reason=message[:120])
         return
 
-    if not await _safe_send({"type": "ready"}):
+    ready: dict[str, Any] = {"type": "ready"}
+    if mgr.supports_steering(partner_id):
+        ready["supports_steering"] = True
+    if not await _safe_send(ready):
         return
 
     logger.info("WebSocket connected for partner '%s'", partner_id)
@@ -2024,13 +2038,32 @@ async def partner_chat_ws(ws: WebSocket, partner_id: str):
             if frame.get("type") in {"done", "stopped"}:
                 return
 
-    def _start_drain(queue: asyncio.Queue) -> None:
+    subscribed = None
+
+    async def _subscribe(turn, opening: dict[str, Any]) -> bool:
+        nonlocal subscribed
         prev = drain["task"]
         if prev is not None and not prev.done():
+            if subscribed is turn:
+                return await _safe_send(opening)
             prev.cancel()
+        # A fast answer may finish and release its replay buffer while
+        # the socket is sending the admission frame.
+        queue = turn.subscribe()
+        if not await _safe_send(opening):
+            return False
+        if opening["type"] == "resuming" and turn.user_content:
+            if not await _safe_send({"type": "user_echo", "content": turn.user_content}):
+                return False
+        subscribed = turn
         drain["task"] = asyncio.create_task(_drain(queue))
+        return True
 
     def _resolve_key(data: dict[str, Any]) -> str:
+        if mgr.supports_steering(partner_id) and not any(
+            data.get(k) for k in ("session_key", "session_id", "chat_id")
+        ):
+            return COMPANION_SESSION_KEY
         return str(
             data.get("session_key")
             or mgr.web_session_key(
@@ -2070,10 +2103,8 @@ async def partner_chat_ws(ws: WebSocket, partner_id: str):
                 # streaming answer the user was watching survives the reload.
                 turn = mgr.subscribe_web_turn(partner_id, _resolve_key(data))
                 if turn is not None:
-                    await _safe_send({"type": "resuming"})
-                    if turn.user_content:
-                        await _safe_send({"type": "user_echo", "content": turn.user_content})
-                    _start_drain(turn.subscribe())
+                    if not await _subscribe(turn, {"type": "resuming"}):
+                        break
                 else:
                     key = _resolve_key(data)
                     frame_type = (
@@ -2107,11 +2138,17 @@ async def partner_chat_ws(ws: WebSocket, partner_id: str):
 
             try:
                 session_key = _resolve_key(data)
+                submission_id = data.get("client_submission_id")
+                if submission_id is not None and (
+                    not isinstance(submission_id, str) or not 1 <= len(submission_id) <= 256
+                ):
+                    raise ValueError("Invalid client_submission_id")
                 turn = mgr.start_web_turn(
                     partner_id,
                     session_key,
                     content,
                     media_paths,
+                    client_submission_id=submission_id,
                     account_id=get_current_user_or_none().id
                     if get_current_user_or_none()
                     else None,
@@ -2130,7 +2167,7 @@ async def partner_chat_ws(ws: WebSocket, partner_id: str):
                 if not await _safe_send({"type": "turn_busy", "content": str(exc)}):
                     break
                 continue
-            except ValueError as exc:
+            except (ValueError, PermissionError) as exc:
                 if not await _safe_send({"type": "error", "content": str(exc)}):
                     break
                 continue
@@ -2141,9 +2178,8 @@ async def partner_chat_ws(ws: WebSocket, partner_id: str):
             # Admission is distinct from execution: a later error can happen
             # after the question was persisted, so clients must not restore it
             # as a rejected draft and accidentally submit it twice.
-            if not await _safe_send({"type": "accepted", "session_key": session_key}):
+            if not await _subscribe(turn, {"type": "accepted", "session_key": session_key}):
                 break
-            _start_drain(turn.subscribe())
 
     async def _handle_channel_activity():
         await activity_attached.wait()

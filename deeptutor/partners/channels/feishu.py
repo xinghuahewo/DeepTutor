@@ -2112,6 +2112,33 @@ class FeishuChannel(BaseChannel):
         queued.add_done_callback(release_failed_queue)
         return card_response(pending_card)
 
+    async def send_companion(self, recipient: str, text: str, message_id: str) -> str | None:
+        """主动私聊使用稳定的请求标识。返回飞书回执，明确拒绝返回空值，传输异常由投递层核对。"""
+        if not self._client or not self.is_allowed(recipient):
+            return None
+        from lark_oapi.api.im.v1 import CreateMessageRequest, CreateMessageRequestBody
+
+        request = (
+            CreateMessageRequest.builder()
+            .receive_id_type("open_id")
+            .request_body(
+                CreateMessageRequestBody.builder()
+                .receive_id(recipient)
+                .uuid(str(uuid.uuid5(uuid.NAMESPACE_URL, message_id)))
+                .msg_type("text")
+                .content(json.dumps({"text": text}, ensure_ascii=False))
+                .build()
+            )
+            .build()
+        )
+        response = await asyncio.to_thread(self._client.im.v1.message.create, request)
+        if not response.success():
+            return None
+        receipt = getattr(response.data, "message_id", None)
+        if not receipt:
+            raise RuntimeError("Feishu accepted a message without a receipt")
+        return receipt
+
     async def send(self, msg: OutboundMessage) -> None:
         """Send a message through Feishu, including media (images/files) if present."""
         if not self._client:
