@@ -1,4 +1,6 @@
 {
+  "Search past conversations": "搜尋過往對話",
+  "Allow your companion to search Chat and other channels during conversations and scheduled tasks.": "允許學伴在聊天和履行約定時，視需要查閱一般 Chat 和其他頻道的對話原文。",
   "Agreements": "約定",
   "Also notify": "同步通知",
   "An existing scheduled task already covers this agreement.": "已有相同的排程工作，請先在原對話取消再儲存約定。",

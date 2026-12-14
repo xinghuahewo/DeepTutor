@@ -1,4 +1,6 @@
 {
+  "Search past conversations": "過去の会話を検索",
+  "Allow your companion to search Chat and other channels during conversations and scheduled tasks.": "学習パートナーが会話中や予定したタスクの実行時に、通常のチャットや他のチャンネルの会話を検索できるようにします。",
   "Agreements": "約束",
   "Also notify": "通知先を追加",
   "An existing scheduled task already covers this agreement.": "同じ内容のタスクがすでに登録されています。",

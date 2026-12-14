@@ -1,6 +1,6 @@
 # 私人学伴总体架构
 
-[产品需求](PRD.md) · [开发路线图](ROADMAP.md) · [M4 平级频道](tdd/04-channels.md) · [M3.5 基础架构收敛](tdd/03.5-runtime-convergence.md) · [学伴文档](README.md)
+[产品需求](PRD.md) · [开发路线图](ROADMAP.md) · [M5 记忆系统架构图](tdd/05-memory.md#1-记忆系统架构图) · [M4 平级频道](tdd/04-channels.md) · [M3.5 基础架构收敛](tdd/03.5-runtime-convergence.md) · [学伴文档](README.md)
 
 ## 1. 设计理念 · 大道至简，持续迭代
 
@@ -69,7 +69,8 @@ flowchart TB
     end
     subgraph Run["一次 Turn 怎样执行"]
         W["Worker 领取事件<br/>按类型调用处理函数"] --> H["指定频道中的一次 Turn<br/>Harness + Agent Loop"]
-        M[("记忆、学习资料<br/>与频道记录")] <--> H
+        M[("账户记忆<br/>与学习资料")] --> H
+        N[("学伴记忆<br/>与当前频道笔记")] <--> H
         P["工具与执行能力<br/>逐次检查权限"] <--> H
     end
     I --> W
@@ -84,7 +85,7 @@ flowchart TB
     V -->|用户回复| I
     classDef store fill:#edf5ff,stroke:#4477a6,color:#173b60
     classDef turn fill:#fff2de,stroke:#c66a22,color:#743a11,stroke-width:2px
-    class T,I,M store
+    class T,I,M,N store
     class H turn
     style Start fill:#f2f6fa,stroke:#ced9e1,color:#23374c
     style Run fill:#fdf7ee,stroke:#e8d8c2,color:#54360e
@@ -92,7 +93,7 @@ flowchart TB
     classDef default fill:#ffffff,stroke:#8a9ba8,color:#213547
 ```
 
-小林在普通 Chat 或私人学伴里约好每晚八点出题，系统把时间和事项存进 `timers`。八点到了，Scheduler 把本次到期事件写进 Inbox，Worker 领取后交给学伴。学伴核对约定、联系权限和学习记录，再决定本轮怎么做。
+小林在普通 Chat 或私人学伴里约好每晚八点出题，系统把时间和事项存进 `timers`。八点到了，Scheduler 把本次到期事件写进 Inbox，Worker 领取后交给学伴。学伴核对约定、联系权限和学习记录，再决定本轮怎么做。日常对话可以更新学伴记忆和当前频道笔记，后台履约时对两者只读。见 [M5 记忆系统架构图](tdd/05-memory.md#1-记忆系统架构图)。
 
 如果小林允许再跟进一次，学伴可以在出题时提出半小时后回来看看。原题在 Web 可见时，系统才登记这次跟进。半小时后，Worker 在原频道开启**新的 Turn**，查看小林是否已经答完。问题已解决就静默结束。两轮之间模型可以停止运行。
 
@@ -283,7 +284,7 @@ flowchart TB
     linkStyle default stroke:#7892a8,stroke-width:1.5px
 ```
 
-- **一句话放在哪里？** “以后讲题多举例”是共享偏好。“第三章先写实验”留在毕设笔记里。对话历史按频道保存，其他频道按权限查阅，有需要再取原文。
+- **一句话放在哪里？** “以后讲题多举例”是这位学伴各频道共用的偏好。“第三章先写实验”留在毕设笔记里。对话历史按频道保存，其他频道按权限查阅，有需要再取原文。
 - **谁能改？** 当前频道只改自己的笔记。主频道汇总时保留每项的来源。小林若要继续改实验方案，可以回到毕设频道处理。
 - **一次执行归谁？** 每个 Turn 直接属于一个频道。历史接口中的 `session_key` 沿用频道标识，频道下没有第二级 Session。Web 和飞书可以进入同一频道，回复地址分别保留。
 
@@ -311,10 +312,15 @@ flowchart TB
 
 登录账户或已绑定的 IM 身份决定能访问哪位学伴。定位频道后才能读私有记录。若飞书回复可能对应两道题，先确认用户在答哪一道。详见[跨端路由](tdd/04-channels.md#4-怎样确定一条飞书回复属于哪里)。
 
-- [记忆服务](../../deeptutor/services/memory/)已有原始事件、模块摘要和长期记忆三层。目标是普通 Chat 和学伴共享长期信息，每个频道单独保存对话细节。短期要求不能直接写成长久偏好。
-- [现有 Partner 记忆工具](../../deeptutor/tools/partner_memory.py)读取共享与私人记忆，写入私人记忆，搜索当前 Partner 的历史。账户级写入、跨 Chat 检索、开关和访问范围都需要另行实现验证。
-- [学习快照](../../deeptutor/services/companion/snapshot.py)提供近期活动、错题和复习信息。当快照为空时，学伴只知道自己缺少记录。
-- 明确纠正优先于旧事实，记录来源和适用范围。后台提炼的增量粒度、遗忘后能否再次召回或提炼历史均待定，详见 [PRD](PRD.md)。
+### 学伴怎样使用记忆
+
+**账户记忆单向提供给学伴。** 普通 Chat 记住小林在准备考研，学伴出题时就能参考这个目标。小林只对学伴说“以后叫我小吴”，这句话对学伴的各频道生效。普通 Chat 看不到这条私人偏好、频道笔记和学伴对话。
+
+[现有工具](../../deeptutor/tools/partner_memory.py)分开读取账户记忆和学伴记忆，分别把个人偏好写进学伴记忆、项目进展写进当前频道笔记。[学习快照](../../deeptutor/services/companion/snapshot.py)提供近期活动、错题和复习信息。缺少记录时，学伴无法据此判断用户是否学习。
+
+**账户记忆怎么整理？** [快照采集](../../deeptutor/services/memory/snapshot/adapters.py)跳过私人学伴，避免把频道对话写入账户摘要和长期记忆。群聊和接力的可执行工具中也排除了私人记忆工具。
+
+**什么时候能查原文？** 「检索历史对话」默认开启。日常对话和到期任务共用 `partner_search`，每次查询都按最新设置核验账户、频道和来源权限。关闭开关后，学伴仍可使用当前频道上下文、已有记忆、频道笔记和随约定保存的原题。是否可以主动联系用户由约定和跟进授权决定。见[记忆系统架构图](tdd/05-memory.md#1-记忆系统架构图)和[验收记录](tdd/05-memory.md#4-验收记录)。
 
 ## 8. 约定、任务与授权
 

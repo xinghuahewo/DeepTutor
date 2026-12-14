@@ -22,6 +22,14 @@ vi.mock('@/components/partners/PartnerChat', () => ({
     </div>
   ),
 }))
+const contact = {
+  daily_cap: 5,
+  timezone: 'Asia/Shanghai',
+  quiet_start: '22:00',
+  quiet_end: '07:00',
+  paused: false,
+  delivery_key: '',
+}
 const example = {
   companion_id: 'study',
   main_session_key: 'companion:main',
@@ -41,14 +49,7 @@ const example = {
       weekdays: [],
     },
   ],
-  settings: {
-    daily_cap: 5,
-    timezone: 'Asia/Shanghai',
-    quiet_start: '22:00',
-    quiet_end: '07:00',
-    paused: false,
-    delivery_key: '',
-  },
+  settings: { ...contact, history_search: true },
   feishu: [{ key: 'feishu:ou1', sender_id: 'ou1' }],
   last_delivery: { im_status: 'unknown', web_at_ms: 1 },
 }
@@ -101,10 +102,24 @@ it('saves an opted-in Feishu link and leaves schedule edits available after a co
   fireEvent.click(screen.getByRole('button', { name: 'Save settings' }))
   await waitFor(() =>
     expect(api.saveSettings).toHaveBeenCalledWith({
-      ...example.settings,
+      ...contact,
       delivery_key: 'feishu:ou1',
     })
   )
+})
+
+it('turns off history search for all channels without submitting contact preferences', async () => {
+  const updated = { ...example, settings: { ...example.settings, history_search: false } }
+  api.state.mockResolvedValue(updated)
+  api.saveSettings.mockResolvedValue(updated)
+  render(<StudyCompanion />)
+  const toggle = await screen.findByRole('switch', { name: 'Search past conversations' })
+  expect(toggle).toBeChecked()
+  fireEvent.change(screen.getByLabelText('Also notify'), { target: { value: 'feishu:ou1' } })
+  fireEvent.click(toggle)
+  await waitFor(() => expect(api.saveSettings).toHaveBeenCalledWith({ history_search: false }))
+  await waitFor(() => expect(toggle).not.toBeChecked())
+  expect(screen.getByLabelText('Also notify')).toHaveValue('feishu:ou1')
 })
 
 it('keeps channel notes, agreements and chat together, with a global view at home', async () => {
