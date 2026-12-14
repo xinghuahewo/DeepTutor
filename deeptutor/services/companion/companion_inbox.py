@@ -155,7 +155,6 @@ class CompanionInbox(EventQueue):
                     or item.session_key != event.session_key
                     or item.payload.get("workspace_id") != event.payload.get("workspace_id")
                     or item.payload.get("media")
-                    or item.payload.get("skip_once")
                 ):
                     break
                 conn.execute(

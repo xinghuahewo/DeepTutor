@@ -7,7 +7,6 @@ from collections.abc import Callable
 from dataclasses import replace
 import hashlib
 from pathlib import Path
-import re
 from typing import TYPE_CHECKING, Any
 import uuid
 
@@ -22,14 +21,6 @@ from deeptutor.services.session.turns.inbox import TurnInbox
 
 if TYPE_CHECKING:
     from deeptutor.services.partners.runtime import EventCallback, PartnerRunner, PartnerTurnOptions
-
-
-# M2 只处理明确限定当天的单次跳过。其他约定管理由后续工具处理。
-_SKIP_TODAY = re.compile(
-    r"(?:今晚|今天|今晚上)(?:这道题|的题)?(?:就|先)?(?:算了|不做(?:题)?了|跳过(?:这道题|一题)?|不用出题了)"
-    r"|skip (?:today[’']s|tonight[’']s) question",
-    re.IGNORECASE,
-)
 
 
 def admit(msg: InboundMessage, scope: PartnerScope) -> Receipt:
@@ -65,8 +56,6 @@ def admit(msg: InboundMessage, scope: PartnerScope) -> Receipt:
             if k in meta
         },
     }
-    if not msg.media and _SKIP_TODAY.fullmatch(msg.content.strip().rstrip("。.!！")):
-        payload["skip_once"] = True
     if msg.channel == "web" and msg.media:
         digests = []
         for path in msg.media:
@@ -151,7 +140,7 @@ async def execute_user(
         if saved:
             final, records = event.turn_content or "", event.projection
         else:
-            consumed = []
+            inputs = [event]
             used_tool = False
             inbox = TurnInbox()
 
@@ -161,35 +150,26 @@ async def execute_user(
                 return queue.begin_tool(event, name)
 
             def can_retry() -> bool:
-                return not used_tool and not consumed and queue.is_current(event)
+                return not used_tool and len(inputs) == 1 and queue.is_current(event)
 
             def drain():
                 for item in queue.read_inputs(event):
                     inbox.put(item.event_id, item.prompt)
-                    consumed.append(item)
+                    inputs.append(item)
                 return inbox.drain()
 
-            if event.payload.get("skip_once"):
-                from deeptutor.services.prompt.manager import get_prompt_manager
-
-                decision = get_scheduler().agreements.skip_today(event.event_id, event.token)
-                prompts = get_prompt_manager().load_prompts(
-                    "partner", "personal_agent", runner._language()
-                )
-                final, trace, attachments = prompts["skip_today"][decision], [], []
-            else:
-                final, trace, attachments = await runner._run_turn(
-                    msg,
-                    store=store,
-                    options=replace(
-                        options,
-                        drain_user_inputs=drain,
-                        can_retry=can_retry,
-                        companion=replace(scope, begin_tool=begin_tool),
-                    ),
-                    on_event=on_event,
-                    delivery_meta=delivery_meta,
-                )
+            final, trace, attachments = await runner._run_turn(
+                msg,
+                store=store,
+                options=replace(
+                    options,
+                    drain_user_inputs=drain,
+                    can_retry=can_retry,
+                    companion=replace(scope, begin_tool=begin_tool, user_inputs=inputs),
+                ),
+                on_event=on_event,
+                delivery_meta=delivery_meta,
+            )
             records = runner.history_records(msg, final, trace, attachments)
             records[1:1] = [
                 {
@@ -202,7 +182,7 @@ async def execute_user(
                         "activity_id": item.payload.get("metadata", {}).get("_web_activity_id", "")
                     },
                 }
-                for item in consumed
+                for item in inputs[1:]
             ]
             if not queue.record_turn(event, final, [], projection=records):
                 raise RuntimeError("The companion turn lost its lease.")

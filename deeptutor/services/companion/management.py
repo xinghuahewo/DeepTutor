@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import datetime
 import hashlib
 import re
@@ -23,6 +24,7 @@ from deeptutor.services.companion.contracts import (
 )
 from deeptutor.services.companion.identities import get_companion, get_or_create_companion
 from deeptutor.services.companion.module_service import get_scheduler
+from deeptutor.services.companion.queue import QueuedEvent
 from deeptutor.services.companion.schedule import (
     parse_hhmm,
     validate_schedule,
@@ -32,8 +34,12 @@ from deeptutor.services.companion.schedule import (
 
 class AgreementRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    action: Literal["create", "list", "update", "pause", "resume", "cancel"]
+    action: Literal["create", "list", "update", "pause", "resume", "cancel", "skip_once"]
     agreement_id: str = Field(default="", max_length=64)
+    scheduled_at: str | None = Field(
+        default=None, description="For skip_once, copy the scheduled_at value returned by list."
+    )
+    revision: int | None = Field(default=None, ge=0)
     content: str | None = Field(
         default=None,
         min_length=1,
@@ -115,6 +121,7 @@ def receipt(agreement: Agreement) -> dict:
 
     return dict(
         agreement_id=agreement.agreement_id,
+        revision=agreement.revision,
         content=agreement.spec.content,
         frequency=schedule.kind,
         timezone=schedule.tz,
@@ -124,6 +131,20 @@ def receipt(agreement: Agreement) -> dict:
         status=agreement.status,
         next_run=local(agreement.next_run_at_ms) if agreement.status == "active" else None,
     )
+
+
+def _today(agreement: Agreement, received_ms: int) -> datetime | None:
+    """以收件时在约定时区的日期为准，包括已入队的一次性约定。"""
+    if agreement.status not in ("active", "done") or agreement.created_at_ms > received_ms:
+        return None
+    tz = zone(agreement.spec.schedule.tz)
+    day = datetime.fromtimestamp(received_ms / 1000, tz).date()
+    for ms in (agreement.next_run_at_ms, agreement.last_fired_at_ms):
+        if ms is not None:
+            due = datetime.fromtimestamp(ms / 1000, tz)
+            if due.date() == day:
+                return due
+    return None
 
 
 def _legacy_conflict(user_id: str, pid: str, spec: AgreementSpec) -> str | None:
@@ -183,6 +204,7 @@ def manage_agreement(
     session: str = "",
     turn_id: str = "",
     partner_id: str = "",
+    user_inputs: Sequence[QueuedEvent] = (),
 ) -> dict:
     actor = get_current_user()
     identity = get_companion(actor)
@@ -190,14 +212,16 @@ def manage_agreement(
     service = scheduler.agreements
     if partner_id and (not identity or identity.partner_id != partner_id):
         raise PermissionError("Companion owner mismatch.")
+    received_ms = user_inputs[-1].scheduled_at_ms if user_inputs else scheduler.now_ms()
     if request.action == "list":
-        return {
-            "agreements": [
-                receipt(a)
-                for a in service.list_for_user(actor.id)
-                if identity and a.companion_id == identity.partner_id
-            ]
-        }
+        items = []
+        for item in service.list_for_user(actor.id, include_done=True):
+            if not identity or item.companion_id != identity.partner_id:
+                continue
+            due = _today(item, received_ms)
+            if due or item.status != "done":
+                items.append({**receipt(item), "scheduled_at": due.isoformat() if due else None})
+        return {"agreements": items}
     if request.action == "create":
         default_zone = (
             scheduler.queue.get_settings(identity.partner_id).timezone if identity else ""
@@ -210,6 +234,23 @@ def manage_agreement(
         item = service.get(actor.id, request.agreement_id)
         if item.companion_id != identity.partner_id:
             raise AgreementNotFound(request.agreement_id)
+        if request.action == "skip_once":
+            due = _today(item, received_ms)
+            if (
+                not due
+                or request.scheduled_at != due.isoformat()
+                or request.revision != item.revision
+            ):
+                raise ValueError("List the current occurrences and confirm the one to skip.")
+            with scheduler.store.tx() as conn:
+                if user_inputs and (
+                    user_inputs[0].user_id != actor.id
+                    or user_inputs[0].companion_id != identity.partner_id
+                    or not scheduler.queue.owns_current(conn, user_inputs[0])
+                ):
+                    raise PermissionError("The companion turn lost its lease.")
+                status = service.skip_once(conn, item, round(due.timestamp() * 1000))
+            return {**receipt(item), "scheduled_at": request.scheduled_at, "outcome": status}
         if request.action == "cancel":
             if not service.delete(actor.id, item.agreement_id):
                 raise AgreementNotFound(item.agreement_id)

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from datetime import datetime
 import sqlite3
 import time
 import uuid
@@ -17,7 +16,7 @@ from deeptutor.services.companion.contracts import (
     CreateAgreementResult,
 )
 from deeptutor.services.companion.events import Event, Target, insert_event
-from deeptutor.services.companion.schedule import Schedule, parse_hhmm, validate_schedule, zone
+from deeptutor.services.companion.schedule import Schedule, parse_hhmm, validate_schedule
 from deeptutor.services.companion.store import CompanionStore
 from deeptutor.services.companion.timers import (
     DEFAULT_GRACE_MS,
@@ -205,75 +204,65 @@ class AgreementService:
                 raise AgreementNotFound(agreement_id) from exc
         return self.get(user_id, agreement_id)
 
-    def skip_today(self, event_id: str, token: str) -> str:
-        """按收件时的当地日期定位一次约定，和操作回执一起提交。"""
-        with self._store.tx() as conn:
-            now = self._now_ms()
-            request = conn.execute(
-                "SELECT * FROM events WHERE event_id=? AND lease_token=? AND lease_until_ms>?"
-                " AND kind='user_message' AND status='running'",
-                (event_id, token, now),
-            ).fetchone()
-            if not request:
-                raise RuntimeError("The companion turn lost its lease.")
-            if request["skip_result"]:
-                return request["skip_result"]
-            rows = conn.execute(
-                _SELECT + "AND user_id=? AND companion_id=?"
-                " AND status IN ('active','done') AND created_at_ms<=?",
-                (request["user_id"], request["companion_id"], request["created_at_ms"]),
-            ).fetchall()
-            targets = []
-            for row in rows:
-                timer = Timer.from_row(row)
-                agreement = _as_agreement(timer)
-                # 用户明确指向某个对象时，只在约定原文中匹配该指代。
-                if any(
-                    word in request["prompt"].casefold()
-                    and word not in agreement.spec.content.casefold()
-                    for word in ("题", "question")
-                ):
-                    continue
-                tz = zone(agreement.spec.schedule.tz)
-                today = datetime.fromtimestamp(request["scheduled_at_ms"] / 1000, tz).date()
-                for scheduled in (agreement.last_fired_at_ms, agreement.next_run_at_ms):
-                    if scheduled and datetime.fromtimestamp(scheduled / 1000, tz).date() == today:
-                        targets.append((timer, scheduled))
-            result = "ambiguous" if targets else "none"
-            if len(targets) == 1:
-                timer, scheduled = targets[0]
-                target = timer.occurrence_id(scheduled)
-                insert_event(
-                    conn,
-                    timer.target,
-                    timer.event,
-                    event_id=target,
-                    timer_id=timer.timer_id,
-                    timer_revision=timer.revision,
-                    scheduled_at_ms=scheduled,
-                    now_ms=now,
-                    skipped="user_skip",
-                )
-                conn.execute(
-                    "UPDATE events SET status='skipped', detail='user_skip',finished_at_ms=?"
-                    " WHERE event_id=? AND timer_revision=? AND status IN ('pending','turn_done')",
-                    (now, target, timer.revision),
-                )
-                saved = conn.execute(
-                    "SELECT status,detail FROM events WHERE event_id=?", (target,)
-                ).fetchone()
-                if saved["detail"] == "user_skip":
-                    result = "skipped"
-                elif saved["status"] == "delivered":
-                    conn.execute(
-                        "UPDATE outbox SET im_status='cancelled' WHERE event_id=? AND im_status IN ('pending','retry')",
-                        (target,),
-                    )
-                    result = "delivered"
-                else:
-                    result = "closed"
-            conn.execute("UPDATE events SET skip_result=? WHERE event_id=?", (result, event_id))
-            return result
+    def skip_once(
+        self,
+        conn: sqlite3.Connection,
+        agreement: Agreement,
+        scheduled_at_ms: int,
+    ) -> str:
+        """在已验证执行权的事务中关闭指定的一次，保留日程和已送达记录。"""
+        row = conn.execute(
+            _SELECT + "AND timer_id=? AND user_id=? AND companion_id=? AND revision=?"
+            " AND status IN ('active','done')",
+            (
+                f"agreement:{agreement.agreement_id}",
+                agreement.user_id,
+                agreement.companion_id,
+                agreement.revision,
+            ),
+        ).fetchone()
+        if not row:
+            raise AgreementNotFound(agreement.agreement_id)
+        timer = Timer.from_row(row)
+        event_id = timer.occurrence_id(scheduled_at_ms)
+        now = self._now_ms()
+        if scheduled_at_ms == timer.next_fire_at_ms:
+            insert_event(
+                conn,
+                timer.target,
+                timer.event,
+                event_id=event_id,
+                timer_id=timer.timer_id,
+                timer_revision=timer.revision,
+                scheduled_at_ms=scheduled_at_ms,
+                now_ms=now,
+                skipped="user_skip",
+            )
+        saved = conn.execute(
+            "SELECT e.status,e.detail,o.web_at_ms FROM events e LEFT JOIN outbox o USING(event_id)"
+            " WHERE e.event_id=? AND e.timer_revision=?",
+            (event_id, timer.revision),
+        ).fetchone()
+        if not saved:
+            raise ValueError("The scheduled occurrence has changed.")
+        # Web 写入和事件收尾之间也可能收到普通 Chat 发来的操作。
+        if saved["status"] == "delivered" or saved["web_at_ms"] is not None:
+            conn.execute(
+                "UPDATE outbox SET im_status='cancelled' WHERE event_id=?"
+                " AND im_status IN ('pending','retry')",
+                (event_id,),
+            )
+            return "delivered"
+        if saved["detail"] == "user_skip":
+            return "skipped"
+        if saved["status"] not in ("pending", "running", "turn_done"):
+            return "closed"
+        conn.execute(
+            "UPDATE events SET status='skipped', detail='user_skip',finished_at_ms=?,"
+            " lease_token='',lease_until_ms=0 WHERE event_id=?",
+            (now, event_id),
+        )
+        return "skipped"
 
     def pause(self, user_id: str, agreement_id: str) -> Agreement:
         self.get(user_id, agreement_id)

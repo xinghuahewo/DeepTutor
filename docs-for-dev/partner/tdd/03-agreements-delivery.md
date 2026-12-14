@@ -1,6 +1,8 @@
 # M3 技术设计 · 约定与交付
 
-[路线图](../ROADMAP.md) · [产品验收](../PRD.md) · [执行与恢复](02-partner-runtime.md)
+[路线图](../ROADMAP.md) · [产品验收](../PRD.md) · [执行与恢复](02-partner-runtime.md) · [M3.5 基础架构收敛](03.5-runtime-convergence.md)
+
+**进度**　指定时间出题与复合约定已通过 Web 复验。学习小结的时间依据和真实飞书收发仍待验收。下文记录现有行为及验收证据。
 
 ## 验收入口
 
@@ -20,7 +22,7 @@
 
 1. 用户在普通 Chat 或私人学伴说出这项安排。[AgreementExtension](../../../deeptutor/capabilities/partner/agreements.py) 为普通对话或本人学伴挂载 `companion_agreement`，由服务端传入账户、来源会话和本轮上下文。已经进入旧定时任务的请求、群聊和主动出题过程沿用各自的工具范围。
 2. [manage_agreement](../../../deeptutor/services/companion/management.py) 解析任务和本地时间，核对本人学伴。页面和工具共用这个入口。[AgreementService.create](../../../deeptutor/services/companion/agreements.py) 在同一事务中检查来源标识和已有安排，登记 `agreement_due` 定时器或返回已有约定。一次性任务按绝对时刻比较，周期任务按当地时间、时区和星期比较。回执包含约定编号、内容、来源、频率、时区、状态和下次时间。修改或暂停会改变版本。
-3. [AgreementTool.execute](../../../deeptutor/capabilities/partner/agreements.py) 收到 `created` 或 `exists`，并确认约定状态为 `active` 且有下次执行时间后，返回 `ToolResult(terminate_turn=True)`。公共循环直接展示事项、频率、下次时间和时区，以此结束当前 Turn。完整回执保留在 `metadata.agreement` 中。参数不全、旧任务冲突、重复提交已暂停的约定和管理操作都可继续对话。
+3. [AgreementTool.execute](../../../deeptutor/capabilities/partner/agreements.py) 收到 `created` 或 `exists`，并确认约定状态为 `active` 且有下次执行时间后，返回 `ToolResult(terminate_turn=True)`。公共循环直接展示事项、频率、下次时间和时区，以此结束当前 Turn。完整回执保留在 `metadata.agreement` 中。参数不全、旧任务冲突、重复提交已暂停的约定时都可继续对话。
 4. 到点后，[TimerService.fire_due](../../../deeptutor/services/companion/timers.py) 在同一事务里把事件写入收件箱并推进日程。[Scheduler._dispatch](../../../deeptutor/services/companion/scheduler.py) 通过 `EventQueue.claim_next` 领取事件，按类型调用 [CompanionRuntime._run_agreement](../../../deeptutor/services/companion/runtime.py)。学伴检查版本、主动消息开关、免打扰和当地当日额度，通过后由 [generate_candidate](../../../deeptutor/services/partners/companion_runtime.py) 调用 [PartnerRunner.run_proactive](../../../deeptutor/services/partners/runtime.py)，在新的 Partner Turn 中根据约定和[学习快照](../../../deeptutor/services/companion/snapshot.py) 出题。生成后再次检查执行条件。
 5. [CompanionInbox.record_turn](../../../deeptutor/services/companion/companion_inbox.py) 在保存候选内容的事务里写入一条 Outbox 记录。[CompanionDeliveryService.publish](../../../deeptutor/services/partners/companion_delivery.py) 再次核对执行权和额度，用稳定的消息标识调用 [project_turn](../../../deeptutor/services/partners/sessions.py)，将题目写入本人的 `companion:main`。保存可见时间后，未读数和当日额度各增加一次。
 6. 用户在网页选择已绑定的飞书私聊后，投递记录保存收件人和本次绑定时间。[FeishuChannel.send_companion](../../../deeptutor/partners/channels/feishu.py) 使用从消息标识派生的请求 UUID。私聊回复由 `PartnerRunner._identify` 复核发送者和绑定关系，进入同一条主会话。用户可以在 Web 回看题目、作答和后续讲解。
@@ -33,6 +35,8 @@
 
 一份约定对应 `timers` 中的一条记录。约定清单按账户和事件类型查询，创建和修改按事项和日程去重。旧页面传来的类别由兼容入口忽略。[M2 迁移](02-partner-runtime.md#旧库升级)保留约定编号、来源引用和已入队事件的执行进度。
 
+“今晚算了”由普通 Chat 和私人学伴共用的约定工具处理。学伴用 `list` 查看当天的安排，确认目标后用 `skip_once` 跳过一次。工具返回具体事项及执行结果，本轮结束。已发出的消息保留在原会话，仍可取消的通知停止重试。详见 [M3.5 单次跳过](03.5-runtime-convergence.md#3-让用户只跳过指定的一次)。
+
 ## Web 入口和回执
 
 打开「伙伴 → 我的学伴」。[学伴页](../../../web/components/partners/StudyCompanion.tsx) 复用 [PartnerChat](../../../web/components/partners/PartnerChat.tsx)。手机上可在主会话和约定清单间切换。[接口](../../../deeptutor/api/routers/companion.py) 使用当前账户解析学伴。
@@ -41,7 +45,7 @@
 | --- | --- |
 | `GET /api/partners/companion/state` | 查询当前学伴、未读数、约定、联系设置和最近一次渠道状态。首次访问前返回空状态 |
 | `POST /api/partners/companion/open` | 打开或创建本人的主会话。尚未设置时区时采用浏览器的 IANA 时区 |
-| `POST /api/partners/companion/agreements` | 支持创建、列举、修改、暂停、恢复和取消。旧任务明确冲突时返回 409 |
+| `POST /api/partners/companion/agreements` | 支持创建、列举、修改、暂停、恢复、取消和单次跳过。传 `action=skip_once` 时带上 `list` 返回的 `agreement_id`、`scheduled_at` 和 `revision`。时间或版本不匹配返回 422。旧任务明确冲突时返回 409 |
 | `PATCH /api/partners/companion/settings` | 调整主动消息开关、免打扰时段、时区、每日上限和飞书通知目标。默认仅 Web |
 | `POST /api/partners/companion/read` | 当前页面可见并加载到目标消息后才确认已读。更新范围截止于请求携带的消息标识 |
 

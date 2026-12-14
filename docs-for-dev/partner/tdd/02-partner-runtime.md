@@ -11,14 +11,16 @@ flowchart LR
     W -->|按类型分发| H["处理函数<br/>按需执行 Turn"]
     H --> C["完成或跳过"]
     H --> O["主动消息<br/>交给 Outbox"]
-    H -. 登记下次触发 .-> T
+    H -.->|"M3.5 拟接入授权跟进"| T
     classDef core stroke-width:2px
     class T,Q core
 ```
 
 Worker 按主题领取事件，用户消息优先，同一主题串行，全局最多同时执行 8 项。
 
-一条每日安排在 `timers` 里只有一行。今晚八点到期，系统在 `events` 里登记今晚这一次，并把定时器推到明晚八点。今晚失败、重试或跳过，都只更新今晚的事件。图中的虚线表示处理函数也可以登记新的定时器。
+一条每日安排在 `timers` 里只有一行。今晚八点到期，系统在 `events` 里登记今晚这一次，并把定时器推到明晚八点。今晚失败、重试或跳过，都只更新今晚的事件。
+
+图中虚线表示 [M3.5 拟接入的跟进](03.5-runtime-convergence.md#4-学伴怎样安排下一次跟进)。M2 已支持登记任意一次性定时事件。学伴在 Turn 中提出下一次检查、到期回到原会话的功能待实施。
 
 ## 1. 触发 · 怎么知道到点了？
 
@@ -71,6 +73,8 @@ scheduler.timers.create(target, Schedule("daily", "Asia/Shanghai", local_time="2
 
 每个执行进程在启动时注册处理函数。`timers.update`、`pause`、`resume` 和 `cancel` 分别负责改期或更新载荷、暂停、恢复、取消。常规处理成功返回 `None`，调度器复核执行权和定时器版本后记为 `completed`。自行保存、延期或跳过的处理函数在更新事件后返回 `Outcome`。事件载荷由处理函数解释。上述路径可以独立运行，见[可执行示例](../../../tests/services/companion/test_scheduler.py)。
 
+**现有接口的风险**　只返回 `Outcome` 会让数据库中的事件仍处于 `running`，租约到期后可再次执行。[M3.5 拟统一提交责任](03.5-runtime-convergence.md#2-谁负责把一次事件处理完)，以数据库写入结果生成回执。
+
 ## 4. 可靠性 · 中断、重复、错过怎么办？
 
 | 发生什么 | 怎么恢复 |
@@ -94,13 +98,15 @@ scheduler.timers.create(target, Schedule("daily", "Asia/Shanghai", local_time="2
 | 20:00 已入队，22:01 恢复 | 接着处理原事件，重新检查执行条件 |
 | 错过多个周期 | 只对最近一次应用补跑窗口，再计算未来的下一次 |
 
+**已知缺口**　如果周一、周二都已按时入队，直到周二才消费周一事件，[verified_brief](../../../deeptutor/services/partners/proactive.py) 会用已推进的日程拒绝周一事件。复现和修复方向见 [M3.5](03.5-runtime-convergence.md#到期和仍然有效是两次判断)。
+
 ## 学伴怎样接入 M2？
 
 [CompanionRuntime](../../../deeptutor/services/companion/runtime.py) 注册 `user_message` 和 `agreement_due` 两个处理函数。前者接手失联的前台消息，后者执行到期约定。当前产品使用 `companion:main` 主会话。
 
-- **用户提问**　[submit_user → execute_user](../../../deeptutor/services/partners/companion_runtime.py) 保留实时输出。[CompanionInbox.enqueue_user](../../../deeptutor/services/companion/companion_inbox.py) 递增 `topic_versions`。模型下一次请求前，`read_inputs` 取出同一来源会话和工作区连续追加的文本，经 [TurnInbox](../../../deeptutor/services/session/turns/inbox.py) 交给本轮。附件和单次跳过单独排队。
+- **用户提问**　[submit_user → execute_user](../../../deeptutor/services/partners/companion_runtime.py) 保留实时输出。[CompanionInbox.enqueue_user](../../../deeptutor/services/companion/companion_inbox.py) 递增 `topic_versions`。模型下一次请求前，`read_inputs` 取出同一来源会话和工作区连续追加的文本，经 [TurnInbox](../../../deeptutor/services/session/turns/inbox.py) 交给本轮。用户中途要求跳过今晚的练习也走这条路径。附件和其他会话的消息另开一轮。
 - **约定到期**　[AgreementService.create](../../../deeptutor/services/companion/agreements.py) 核对来源与内容，登记携带事项和来源的 `agreement_due` 定时器。到期后 `_run_agreement` 检查身份、版本、暂停状态、免打扰和每日额度。免打扰只推迟这次事件。主动生成默认限时 60 秒。检查通过后 `generate_candidate → PartnerRunner.run_proactive` 进入 [M1](01-partner-harness.md)。
-- **出题时用户改口**　新消息让输入版本从 12 变成 13。`CompanionInbox.record_turn` 拒绝版本 12 的草稿。后台让出执行权，先处理新消息。若用户说“今晚算了”，`skip_today` 只跳过今天这次，明晚照常。若用户只是问别的问题，回答后再评估原事件。
+- **出题时用户改口**　新消息让输入版本从 12 变成 13。`CompanionInbox.record_turn` 拒绝版本 12 的草稿。后台让出执行权，先处理新消息。学伴用 [list 和 skip_once](03.5-runtime-convergence.md#3-让用户只跳过指定的一次) 确认并跳过指定的一次。用户只是问别的问题时，回答后再评估原事件。
 - **保存和恢复**　生成成功后，学伴在同一事务保存候选内容和待投递记录，交给 [M3](03-agreements-delivery.md)。恢复时，`turn_done` 只补写缺失的历史或继续投递。Web 已可见就补记事件完成。工具可能已修改数据却没留下结果时，标记 `failed / effects_unknown` 等待核对。
 
 ### 旧库升级

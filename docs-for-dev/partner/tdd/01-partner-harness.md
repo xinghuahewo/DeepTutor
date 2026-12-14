@@ -2,7 +2,7 @@
 
 [学伴文档](../README.md) · [产品需求](../PRD.md) · [总体架构](../ARCHITECTURE.md) · [开发路线图](../ROADMAP.md)
 
-**状态**　M1 已实现并在隔离账户验证。第 7 节给出脚本化测试入口、真实模型样例和本阶段的验证范围。
+**状态**　M1 已实现并在隔离账户验证。第 7 节给出脚本化测试入口、真实模型样例和本阶段的验证范围。[M3.5](03.5-runtime-convergence.md) 将在此基础上统一候选生成接口，验证授权跟进。
 
 ## 1. 交付目标与边界
 
@@ -102,7 +102,9 @@ Pipeline 使用 `event_source="partner"` 和 `emit_result=False`，由能力统�
 | `superseded` | RESULT，`completed=true`，空文本，带失效标记 | 正常结束本次计算，不当成已交付。M2 等新消息处理完再评估 |
 | `failed` | 标准 ERROR 与失败 DONE，或公共未完成协议 | 保留失败原因和重试属性。不得把失败伪装成静默、承诺或成功 |
 
-[collect_candidate](../../../deeptutor/services/partners/proactive.py) 消费到 DONE 后返回 `PartnerCandidate`，保留可用的 `cost_summary`。失败抛出 `CandidateError`，传递引擎给出的原因、错误码与重试建议，取消则直接传播。旧版 [CompanionBrain.run_turn](../../../deeptutor/services/companion/contracts.py) 用空内容表示静默，无法表达失效。M1 保留独立调用入口，默认调度器仍使用原有实现。
+[collect_candidate](../../../deeptutor/services/partners/proactive.py) 消费到 DONE 后返回 `PartnerCandidate`，保留可用的 `cost_summary`。失败抛出 `CandidateError`，传递引擎给出的原因、错误码与重试建议，取消则直接传播。
+
+当前 [create_scheduler](../../../deeptutor/services/companion/module_service.py) 已注入 [generate_candidate](../../../deeptutor/services/partners/companion_runtime.py)，将候选转换为 `TurnResult`，保留正文和失效标记。未注入候选函数时，[CompanionRuntime](../../../deeptutor/services/companion/runtime.py) 仍有旧 Brain 分支。受控 `custom` 检查验证了静默能力，定时回到来源会话的路径见 [M3.5 设计](03.5-runtime-convergence.md#4-学伴怎样安排下一次跟进)。
 
 ### 5.3 可见性与历史
 
@@ -163,4 +165,4 @@ DEEPTUTOR_CHAT_ENGINE=typescript-native python -m pytest -q tests/services/partn
 
 ## 8. 兼容与回退
 
-M1 沿用原有会话和约定存储。遇到身份或输出异常时先停用内部候选调用，保留身份校验。若需回退用户对话，同步恢复工作区能力、执行路由和结果来源，复跑 H2 至 H4，确认旧记录可读、回答只显示一次。M2 将接入统一领取和提交时版本复核。
+M1 沿用原有会话和约定存储。遇到身份或输出异常时先停用内部候选调用，保留身份校验。若需回退用户对话，同步恢复工作区能力、执行路由和结果来源，复跑 H2 至 H4，确认旧记录可读、回答只显示一次。统一领取和提交时版本复核见 [M2](02-partner-runtime.md)。

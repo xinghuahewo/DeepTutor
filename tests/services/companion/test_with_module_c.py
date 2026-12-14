@@ -218,7 +218,7 @@ async def test_worker_keeps_its_own_clock_after_another_scheduler_starts(compani
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["unlink", "pause", "cancel", "quiet"])
+@pytest.mark.parametrize("change", ["unlink", "pause", "cancel", "skip_once", "quiet"])
 async def test_before_retry_recheck_consent_and_quiet_time(companion, monkeypatch, change):
     from dataclasses import replace
 
@@ -239,6 +239,19 @@ async def test_before_retry_recheck_consent_and_quiet_time(companion, monkeypatc
         scheduler.queue.save_settings(replace(settings, paused=True))
     elif change == "cancel":
         scheduler.agreements.delete(companion.owner.id, item.agreement_id)
+    elif change == "skip_once":
+        from deeptutor.services.companion.management import AgreementRequest, manage_agreement
+
+        [listed] = manage_agreement(AgreementRequest(action="list"))["agreements"]
+        assert listed["scheduled_at"] == "2026-12-07T10:00:01+08:00"
+        skip = AgreementRequest(
+            action="skip_once",
+            agreement_id=item.agreement_id,
+            scheduled_at=listed["scheduled_at"],
+            revision=listed["revision"],
+        )
+        assert manage_agreement(skip)["outcome"] == "delivered"
+        assert len(companion.manager.get_history(pid, session_key="companion:main")) == 1
     else:
         scheduler.queue.save_settings(replace(settings, quiet_start="09:00", quiet_end="11:00"))
     companion.clock.advance(minutes=2)

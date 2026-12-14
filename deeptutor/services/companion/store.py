@@ -103,7 +103,6 @@ _EVENT_COLUMNS = {
     "lease_until_ms": "INTEGER NOT NULL DEFAULT 0",
     "reserved_until_ms": "INTEGER NOT NULL DEFAULT 0",
     "effects_started": "INTEGER NOT NULL DEFAULT 0",
-    "skip_result": "TEXT NOT NULL DEFAULT ''",
     "parent_id": "TEXT NOT NULL DEFAULT ''",
     "projection_json": "TEXT NOT NULL DEFAULT '[]'",
     "payload_json": "TEXT NOT NULL DEFAULT '{}'",

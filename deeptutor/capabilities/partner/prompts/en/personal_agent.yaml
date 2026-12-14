@@ -18,9 +18,7 @@ visible_focus: "Focus your message on the learner's learning goal and next step.
 late: "Briefly acknowledge that you are reaching them later than promised."
 delivery: "Fulfill the agreement now. Write the message the learner can act on."
 optional_check: "If the condition holds, write directly to the learner. Otherwise call stay_quiet to finish this check."
-skip_today:
-  skipped: "We’ll skip this one and keep the rest of the schedule."
-  delivered: "Today’s message has already gone out. The rest of the schedule stays the same."
-  ambiguous: "There are several things scheduled today. Which one would you like to skip?"
-  none: "I couldn’t find a matching agreement for today."
-  closed: "Today’s occurrence has already ended."
+skip_once:
+  skipped: "Skipped “{content}” for today. Everything else stays on schedule."
+  delivered: "I already sent “{content}” today. Everything else stays on schedule."
+  closed: "Today’s “{content}” has already ended."
