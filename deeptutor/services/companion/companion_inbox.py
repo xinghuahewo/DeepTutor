@@ -8,6 +8,7 @@ import sqlite3
 from typing import Any
 
 from deeptutor.services.companion.agreements import agreement_id_for
+from deeptutor.services.companion.channels import Channels
 from deeptutor.services.companion.contracts import (
     COMPANION_SESSION_KEY,
     CompanionSettings,
@@ -24,6 +25,11 @@ from deeptutor.services.companion.queue import (
     _row_to_event,
 )
 from deeptutor.services.companion.schedule import parse_hhmm, zone
+
+
+def _message_key(*parts: str) -> str:
+    key = json.dumps(parts, ensure_ascii=False)
+    return "user:" + hashlib.sha256(key.encode()).hexdigest()
 
 
 class CompanionInbox(EventQueue):
@@ -54,7 +60,7 @@ class CompanionInbox(EventQueue):
             and event["trigger_type"] == trigger.trigger_type == "agreement_due"
             and event["user_id"] == trigger.user_id
             and event["companion_id"] == trigger.companion_id
-            and event["topic"] == COMPANION_SESSION_KEY
+            and event["topic"] == trigger.topic
             and event["agreement_id"] == trigger.agreement_id
             and event["timer_revision"] == revision
             and event["scheduled_at_ms"] == round(trigger.scheduled_at.timestamp() * 1000)
@@ -86,22 +92,40 @@ class CompanionInbox(EventQueue):
         if not submission_id.strip() or len(submission_id) > 256:
             raise ValueError("Invalid submission ID")
         scope = (user_id, companion_id, topic)
-        key = json.dumps([*scope, channel, session_key, submission_id], ensure_ascii=False)
-        event_id = "user:" + hashlib.sha256(key.encode()).hexdigest()
+        scoped_id = _message_key(*scope, channel, session_key, submission_id)
+        event_id = scoped_id
+        if (
+            channel != "web"
+            and session_key.startswith("companion:")
+            and payload.get("metadata", {}).get("message_id")
+        ):
+            # IM 消息在原私聊中已有编号。重投时引用变化也只能处理一次。
+            event_id = _message_key(
+                user_id, companion_id, channel, payload.get("chat_id", ""), submission_id
+            )
         now = self._now_ms()
         with self._store.tx() as conn:
+            if topic.startswith("companion:"):
+                Channels(self._store, user_id, companion_id).require(topic, conn)
+            # 旧版本的私聊按频道生成编号，重启后仍沿用已接收的事件。
             old = conn.execute(
-                "SELECT prompt,payload_json,input_version FROM events WHERE event_id=?", (event_id,)
+                "SELECT event_id,topic,session_key,prompt,payload_json,input_version FROM events"
+                " WHERE event_id IN (?,?)",
+                (event_id, scoped_id),
             ).fetchone()
             if old:
                 original = json.loads(old["payload_json"])
                 if (
-                    old["prompt"] != content
+                    old["topic"] != topic
+                    or old["session_key"] != session_key
+                    or old["prompt"] != content
+                    or original.get("metadata", {}).get("parent_id", "")
+                    != payload.get("metadata", {}).get("parent_id", "")
                     or original.get("digest") != payload.get("digest")
                     or original.get("workspace_id") != payload.get("workspace_id")
                 ):
                     raise ValueError("Submission ID already used for a different message")
-                return Receipt(event_id, old["input_version"], False)
+                return Receipt(old["event_id"], old["input_version"], False)
             conn.execute(
                 "INSERT INTO topic_versions VALUES (?,?,?,1)"
                 " ON CONFLICT(user_id,companion_id,topic) DO UPDATE SET version=version+1",
@@ -194,6 +218,8 @@ class CompanionInbox(EventQueue):
                     item.channel != event.channel
                     or item.session_key != event.session_key
                     or item.payload.get("workspace_id") != event.payload.get("workspace_id")
+                    or item.payload.get("metadata", {}).get("parent_id", "")
+                    != event.payload.get("metadata", {}).get("parent_id", "")
                     or item.payload.get("media")
                 ):
                     break

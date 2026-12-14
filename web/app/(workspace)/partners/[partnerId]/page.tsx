@@ -237,6 +237,8 @@ function PartnerDetail() {
   // Sidebar links name an existing actor-owned conversation. Resolve it through
   // the same selection path as Archive/Resume, preserving web continuity locks.
   const requestedSession = searchParams.get("session") || "";
+  const studyChat = (partner?.is_companion || partner?.soul_origin?.type === "companion") &&
+    (!requestedSession || /^companion[:_]/.test(requestedSession));
   const requestedSelection = useRef("");
   const selectionQuery = searchParams.toString();
   const selectSessionKey = useCallback(async (key: string, alreadySaved = false) => {
@@ -249,7 +251,7 @@ function PartnerDetail() {
     router.replace(`/partners/${encodeURIComponent(partnerId)}?${query}`, { scroll: false });
   }, [changeSessionKey, partnerId, router, selectionQuery]);
   useEffect(() => {
-    if (!requestedSession) { requestedSelection.current = ""; return; }
+    if (!requestedSession || studyChat) { requestedSelection.current = ""; return; }
     if (!continuityReady) return;
     const identity = `${partnerId}:${requestedSession}`;
     if (requestedSelection.current === identity) return;
@@ -265,7 +267,7 @@ function PartnerDetail() {
       await changeSessionKey(requestedSession);
     }).catch(() => { if (alive) setToast(t("navigation.loadError")); });
     return () => { alive = false; };
-  }, [requestedSession, continuityReady, partnerId, changeSessionKey, t]);
+  }, [requestedSession, studyChat, continuityReady, partnerId, changeSessionKey, t]);
 
   const toggleContinuity = useCallback(async () => {
     if (!continuityReady || continuityBusy || switchingSession || runtimeContinuityError || chatBusy || !sessionKey) return;
@@ -476,8 +478,7 @@ function PartnerDetail() {
     );
   }
 
-  if ((partner.is_companion || partner.soul_origin?.type === "companion") && activeTab === "chat" &&
-    (!requestedSession || requestedSession === "companion:main" || requestedSession === "companion_main")) {
+  if (studyChat && activeTab === "chat") {
     return <StudyCompanion />;
   }
 

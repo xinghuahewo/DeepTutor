@@ -715,6 +715,7 @@ export default function PartnerChat({
         return;
       }
       if (data.external && data.activity_id) {
+        if (sessionKeyRef.current.startsWith("companion:") && data.session_key !== sessionKeyRef.current) return;
         const activityId = data.activity_id;
         if (data.type === "user_echo") {
           externalLive.set(activityId, {
@@ -1316,7 +1317,7 @@ export default function PartnerChat({
                 {partnerName}
               </p>
               <p className="mt-1 max-w-sm text-[12.5px] text-[var(--muted-foreground)]">
-                {sessionKey === "companion:main"
+                {sessionKey.startsWith("companion:")
                   ? t("Try asking me to send you a practice question every evening at eight.")
                   : t("Say hello — channels are optional, and any connected channel shares this partner's memory.")}
               </p>

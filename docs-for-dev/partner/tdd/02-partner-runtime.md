@@ -105,7 +105,7 @@ scheduler.timers.create(target, Schedule("daily", "Asia/Shanghai", local_time="2
 
 ## 学伴怎样接入 M2？
 
-[CompanionRuntime](../../../deeptutor/services/companion/runtime.py) 注册三类事件。`user_message` 用于接手失联的前台消息。`agreement_due` 和 `follow_up_due` 复用同一个主动处理函数。当前产品使用 `companion:main` 主会话。
+[CompanionRuntime](../../../deeptutor/services/companion/runtime.py) 注册三类事件。`user_message` 用于接手失联的前台消息。`agreement_due` 和 `follow_up_due` 复用同一个主动处理函数。默认入口沿用 `companion:main`。[M4](04-channels.md) 在入队前确认频道，各频道共用同一套调度器。
 
 - **用户提问**　[submit_user → execute → execute_user](../../../deeptutor/services/partners/companion_runtime.py) 保留实时输出。[CompanionInbox.enqueue_user](../../../deeptutor/services/companion/companion_inbox.py) 递增 `topic_versions`。模型下一次请求前，`read_inputs` 取出同一来源会话和工作区连续追加的文本，经 [TurnInbox](../../../deeptutor/services/session/turns/inbox.py) 交给本轮。用户中途要求跳过今晚的练习也走这条路径。附件和其他会话的消息另开一轮。
 - **约定到期**　[AgreementService.create](../../../deeptutor/services/companion/agreements.py) 核对来源与内容，登记携带事项和来源的 `agreement_due` 定时器。到期后 `_run_proactive` 检查身份、版本、暂停状态、免打扰和每日额度。免打扰只推迟这次事件。主动生成默认限时 60 秒。检查通过后 `generate_candidate → PartnerRunner.run_proactive` 进入 [M1](01-partner-harness.md)。

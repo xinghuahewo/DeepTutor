@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING
 
 from deeptutor.multi_user.context import get_current_user
 from deeptutor.services.companion.contracts import (
-    COMPANION_SESSION_KEY,
     DeliveryResult,
     delivery_message_id,
 )
@@ -39,22 +38,34 @@ class CompanionDeliveryService:
         self.scheduler = scheduler
         self.store = scheduler.store
 
-    def get_unread_state(self, companion_id: str) -> dict:
+    def unread_messages(self, companion_id: str):
         user_id = get_current_user().id
-        rows = self.store.query(
-            "SELECT message_id FROM outbox WHERE user_id=? AND companion_id=? AND web_at_ms IS NOT NULL AND read_at_ms IS NULL ORDER BY rowid DESC",
+        return self.store.query(
+            "SELECT o.message_id,e.topic FROM outbox o JOIN events e USING(event_id)"
+            " WHERE o.user_id=? AND o.companion_id=? AND o.web_at_ms IS NOT NULL"
+            " AND o.read_at_ms IS NULL ORDER BY o.rowid DESC",
             (user_id, companion_id),
         )
+
+    def get_unread_state(self, companion_id: str) -> dict:
+        rows = self.unread_messages(companion_id)
         return {"unread_count": len(rows), "latest_unread": rows[0]["message_id"] if rows else None}
 
     def mark_read(self, companion_id: str, message_id: str) -> dict:
         user_id = get_current_user().id
         with self.store.tx() as conn:
-            conn.execute(
-                "UPDATE outbox SET read_at_ms=? WHERE user_id=? AND companion_id=? AND web_at_ms IS NOT NULL"
-                " AND read_at_ms IS NULL AND rowid<=(SELECT rowid FROM outbox WHERE user_id=? AND companion_id=? AND message_id=? AND web_at_ms IS NOT NULL)",
-                (self.scheduler.now_ms(), user_id, companion_id, user_id, companion_id, message_id),
-            )
+            seen = conn.execute(
+                "SELECT o.rowid,e.topic FROM outbox o JOIN events e USING(event_id)"
+                " WHERE o.user_id=? AND o.companion_id=? AND o.message_id=? AND o.web_at_ms IS NOT NULL",
+                (user_id, companion_id, message_id),
+            ).fetchone()
+            if seen:
+                conn.execute(
+                    "UPDATE outbox SET read_at_ms=? WHERE user_id=? AND companion_id=? AND web_at_ms IS NOT NULL"
+                    " AND read_at_ms IS NULL AND rowid<=? AND EXISTS"
+                    " (SELECT 1 FROM events WHERE events.event_id=outbox.event_id AND topic=?)",
+                    (self.scheduler.now_ms(), user_id, companion_id, seen["rowid"], seen["topic"]),
+                )
         return self.get_unread_state(companion_id)
 
     def set_delivery_target(self, companion_id: str, key: str) -> None:
@@ -106,6 +117,22 @@ class CompanionDeliveryService:
                     return target[0]["recipient"]
         return ""
 
+    def quoted_message(
+        self, pid: str, user_id: str, sender_id: str, parent_id: str
+    ) -> tuple[str, str] | None:
+        """只匹配当前私聊绑定期间确认送达的原消息。"""
+        rows = self.store.query(
+            "SELECT e.topic,o.message_id FROM outbox o JOIN events e USING(event_id)"
+            " JOIN delivery_target d ON d.user_id=o.user_id AND d.companion_id=o.companion_id"
+            " AND d.recipient=o.recipient AND d.linked_at=o.linked_at"
+            " WHERE o.companion_id=? AND o.user_id=? AND o.recipient=?"
+            " AND o.im_receipt=? AND o.im_status='delivered' AND o.web_at_ms IS NOT NULL LIMIT 2",
+            (pid, user_id, sender_id, parent_id),
+        )
+        if len(rows) != 1:
+            return None
+        return rows[0]["topic"], rows[0]["message_id"]
+
     def receipt(self, pid: str, message_id: str) -> dict:
         rows = self.store.query(
             "SELECT message_id,web_at_ms,im_status,im_receipt,im_attempts FROM outbox WHERE companion_id=? AND user_id=? AND message_id=? AND web_at_ms IS NOT NULL",
@@ -124,7 +151,7 @@ class CompanionDeliveryService:
                 (now,),
             )
             batch = conn.execute(
-                "SELECT o.*,e.turn_content,e.trigger_type FROM outbox o JOIN events e USING(event_id)"
+                "SELECT o.*,e.turn_content,e.trigger_type,e.topic FROM outbox o JOIN events e USING(event_id)"
                 " WHERE o.im_status IN ('pending','retry') AND o.next_try_ms<=? AND e.status='delivered'"
                 " ORDER BY o.next_try_ms,o.rowid LIMIT 32",
                 (now,),
@@ -162,8 +189,8 @@ class CompanionDeliveryService:
             elif in_quiet_hours(now, tz, settings.quiet_start, settings.quiet_end):
                 state, due = "retry", quiet_hours_end_ms(now, tz, settings.quiet_end)
             elif conn.execute(
-                "SELECT 1 FROM events WHERE companion_id=? AND kind='user_message' AND status IN ('pending','steering','running','turn_done')",
-                (pid,),
+                "SELECT 1 FROM events WHERE companion_id=? AND user_id=? AND topic=? AND kind='user_message' AND status IN ('pending','steering','running','turn_done')",
+                (pid, user_id, row["topic"]),
             ).fetchone():
                 state, due = "retry", now + 5_000
             changed = conn.execute(
@@ -226,7 +253,7 @@ class CompanionDeliveryService:
                 # 升级前已经保存的候选也可在此接续。
                 queue.enqueue_delivery(conn, event)
             row = conn.execute(
-                "SELECT o.*,e.turn_content,e.trigger_type FROM outbox o JOIN events e USING(event_id) WHERE o.message_id=? AND o.companion_id=? AND o.user_id=?",
+                "SELECT o.*,e.turn_content,e.trigger_type,e.topic FROM outbox o JOIN events e USING(event_id) WHERE o.message_id=? AND o.companion_id=? AND o.user_id=?",
                 (message_id, companion_id, actor.id),
             ).fetchone()
             if not row or row["turn_content"] != content or row["trigger_type"] != trigger_type:
@@ -236,6 +263,7 @@ class CompanionDeliveryService:
             if (
                 not event
                 or row["event_id"] != event.event_id
+                or row["topic"] != event.topic
                 or not queue.owns_current(conn, event)
             ):
                 return DeliveryResult(False, "failed_fallback_web", error_code="superseded")
@@ -247,11 +275,11 @@ class CompanionDeliveryService:
             ):
                 return DeliveryResult(False, "rate_limited", message_id=message_id)
             if event.trigger_type == "follow_up_due" and not history.conversation_history(
-                COMPANION_SESSION_KEY, from_message_id=event.payload["source_message_id"]
+                event.topic, from_message_id=event.payload["source_message_id"]
             ):
                 return DeliveryResult(False, "failed_fallback_web", error_code="source_unavailable")
             previous = history.project_turn(
-                COMPANION_SESSION_KEY,
+                event.topic,
                 message_id,
                 [
                     {

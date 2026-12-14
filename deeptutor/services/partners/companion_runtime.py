@@ -42,6 +42,7 @@ def admit(msg: InboundMessage, scope: PartnerScope) -> Receipt:
             k: meta[k]
             for k in (
                 "message_id",
+                "parent_id",
                 "event_id",
                 "chat_type",
                 "channel_type",
@@ -71,6 +72,7 @@ def admit(msg: InboundMessage, scope: PartnerScope) -> Receipt:
         user_id=scope.owner_id,
         companion_id=scope.partner_id,
         session_key=scope.session_key,
+        topic=scope.topic,
         channel=msg.channel,
         submission_id=str(key),
         content=msg.content,
@@ -136,6 +138,7 @@ async def execute_user(
         or scope.owner_id != event.user_id
         or scope.partner_id != event.companion_id
         or scope.session_key != event.session_key
+        or scope.topic != event.topic
         or scope.workspace_id != event.payload["workspace_id"]
     ):
         raise PermissionError("The companion workspace changed.")
@@ -161,6 +164,11 @@ async def execute_user(
                 inputs.append(item)
             return inbox.drain()
 
+        if msg.channel == "feishu" and (quoted := msg.metadata.get("_quoted_message_id")):
+            history = store.conversation_history(scope.session_key, from_message_id=quoted)
+            if not history:
+                raise PermissionError("Quoted message unavailable")
+            options = replace(options, conversation_history=history)
         final, trace, attachments = await runner._run_turn(
             msg,
             store=store,

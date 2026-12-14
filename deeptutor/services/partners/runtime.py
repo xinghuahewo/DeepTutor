@@ -37,6 +37,7 @@ from deeptutor.multi_user.paths import get_path_service_for_scope, user_context
 from deeptutor.partners.bus.events import InboundMessage, OutboundMessage
 from deeptutor.partners.bus.queue import MessageBus
 from deeptutor.partners.helpers import detect_image_mime
+from deeptutor.services.companion.channels import Channels, is_channel_key
 from deeptutor.services.companion.contracts import COMPANION_SESSION_KEY, LearningSnapshot, Trigger
 from deeptutor.services.companion.personas import SOUL_ORIGIN_TYPE
 from deeptutor.services.partners.commands import PartnerCommandHandler, looks_like_partner_command
@@ -161,6 +162,10 @@ def _thread_delivery_meta(msg: InboundMessage) -> dict[str, Any]:
     return meta
 
 
+class UnknownQuote(PermissionError):
+    """已绑定私聊无法确认被引用的原消息。"""
+
+
 class PartnerRunner:
     """Consume a partner's inbound bus and answer with the chat agent loop."""
 
@@ -203,7 +208,18 @@ class PartnerRunner:
         # turn here keeps WebUI behaviour consistent across WeChat, Telegram,
         # Slack, etc.  The channel session remains authoritative for context;
         # these frames are only an observable activity stream.
-        self._identify(msg)
+        try:
+            self._identify(msg)
+        except UnknownQuote as exc:
+            await self.bus.publish_outbound(
+                OutboundMessage(
+                    channel=msg.channel,
+                    chat_id=msg.chat_id,
+                    content=str(exc),
+                    metadata={**_thread_delivery_meta(msg), "_web_activity_mirrored": True},
+                )
+            )
+            return
         # 绑定码和未认证的外部消息仅在原渠道处理，避免镜像到用户会话。
         if self._is_companion and (
             self._link_request(msg) or msg.actor is None or msg.actor.id != self.config.owner_id
@@ -350,12 +366,26 @@ class PartnerRunner:
             ):
                 from .companion_delivery import get_companion_delivery_service
 
-                target = get_companion_delivery_service().selected_recipient(
-                    self.partner_id, user_id
-                )
-                if target == msg.sender_id:
+                delivery = get_companion_delivery_service()
+                target = delivery.selected_recipient(self.partner_id, user_id)
+                parent_id = str(msg.metadata.get("parent_id") or "")
+                msg.metadata.pop("_quoted_message_id", None)
+                if parent_id:
+                    source = (
+                        delivery.quoted_message(self.partner_id, user_id, msg.sender_id, parent_id)
+                        if target == msg.sender_id
+                        else None
+                    )
+                    if not source:
+                        raise UnknownQuote(
+                            "你想接着哪个频道聊？请引用学伴发来的原题，或在网页打开对应频道继续。"
+                            if self._language().startswith("zh")
+                            else "Which channel is this for? Reply to the original exercise or continue in its channel on the web."
+                        )
+                    msg.session_key_override, msg.metadata["_quoted_message_id"] = source
+                elif target == msg.sender_id:
                     msg.session_key_override = COMPANION_SESSION_KEY
-                elif msg.session_key_override == COMPANION_SESSION_KEY:
+                elif (msg.session_key_override or "").startswith("companion:"):
                     msg.actor = None
 
     @property
@@ -426,6 +456,10 @@ class PartnerRunner:
             or identity.config.workspace_id != self.config.workspace_id
         ):
             raise PermissionError("The private companion or workspace has changed.")
+        if is_channel_key(session_key) and session_key != COMPANION_SESSION_KEY:
+            from deeptutor.services.companion.module_service import get_scheduler
+
+            Channels(get_scheduler().store, actor.id, self.partner_id).require(session_key)
         return PartnerScope(self.partner_id, actor.id, self.config.workspace_id, session_key)
 
     def _store_for(self, msg: InboundMessage) -> PartnerSessionStore:
@@ -573,7 +607,7 @@ class PartnerRunner:
         actor = get_current_user()
         if trigger.user_id != actor.id or trigger.companion_id != self.partner_id:
             raise PermissionError("The trigger belongs to another companion.")
-        scope = self._verified_scope(actor, COMPANION_SESSION_KEY)
+        scope = self._verified_scope(actor, trigger.topic)
         store = session_store_for(self.partner_id, actor)
         if trigger.trigger_type == "follow_up_due":
             brief, message_id = verified_follow_up(trigger, self._language())
@@ -617,7 +651,12 @@ class PartnerRunner:
                 finally:
                     reset_llm_selection(token)
 
-    def _turn_context(self, actor: CurrentUser | None, store: PartnerSessionStore):
+    def _turn_context(
+        self,
+        actor: CurrentUser | None,
+        store: PartnerSessionStore,
+        scope: PartnerScope | None = None,
+    ):
         turn = build_partner_turn_context(
             self.partner_id,
             actor,
@@ -625,6 +664,8 @@ class PartnerRunner:
             legacy_own_memory=get_path_service_for_scope(partner_scope(self.partner_id)),
             partner_name=self.config.name,
         )
+        if scope:
+            turn = replace(turn, companion_topic=scope.topic)
         return partner_turn_context(turn)
 
     async def _run_turn(
@@ -790,7 +831,7 @@ class PartnerRunner:
                 if shared_workspace
                 else partner_content_context(self.partner_id, self.config)
             ):
-                with self._turn_context(msg.actor, store):
+                with self._turn_context(msg.actor, store, options.companion):
                     event_stream = get_turn_engine().execute(context)
                     async for event in event_stream:
                         if on_event is not None:
