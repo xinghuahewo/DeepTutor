@@ -613,26 +613,31 @@ class PartnerRunner:
         if trigger.trigger_type == "heartbeat_due":
             from deeptutor.services.partners.proactive import verified_attention
 
-            brief, revisit_limit = verified_attention(trigger, self._language())
+            brief, revisit_limit, local_now = verified_attention(trigger, self._language())
             history = store.conversation_history(scope.session_key)
         elif trigger.trigger_type == "follow_up_due":
-            brief, message_id = verified_follow_up(trigger, self._language())
+            brief, message_id, local_now = verified_follow_up(trigger, self._language())
             history = store.conversation_history(scope.session_key, from_message_id=message_id)
             if not history:
                 return PartnerCandidate("silent")
         else:
-            brief = verified_brief(trigger, self._language())
-            history = (
-                []
-                if trigger.agreement_id and not trigger.conditional
-                else store.conversation_history(scope.session_key)
+            brief, local_now = verified_brief(trigger, self._language())
+            # 履约时仍在原频道。保留发言人和时间，区分刚提出的建议与已发生的行动。
+            required = trigger.trigger_type == "agreement_due" and not trigger.conditional
+            history = store.conversation_history(
+                scope.session_key, on_day=local_now if required else None
             )
         if snapshot is not None and snapshot.user_id != actor.id:
             raise PermissionError("The learning record belongs to another account.")
         if not is_current():
             return PartnerCandidate("superseded")
         with partner_content_context(self.partner_id, self.config):
-            check = ProactiveCheck(trigger, snapshot or get_learning_snapshot(actor.id), is_current)
+            # 简报、频道记录和公共循环中的“今天”使用同一时区。
+            check = ProactiveCheck(
+                replace(trigger, fired_at=local_now),
+                snapshot or get_learning_snapshot(actor.id),
+                is_current,
+            )
             check.can_follow_up = get_scheduler().follow_ups.allowed(trigger)
             if trigger.trigger_type == "heartbeat_due":
                 check.revisit_limit = revisit_limit
@@ -654,7 +659,7 @@ class PartnerRunner:
             )
             context = self._build_context(message, store=store, options=options)
             check.turn_id = context.metadata["turn_id"]
-            with self._turn_context(actor, store, scope):
+            with self._turn_context(actor, store, options.companion):
                 _, token = activate_llm_selection(self.config.llm_selection or None)
                 try:
                     try:
@@ -685,7 +690,13 @@ class PartnerRunner:
             partner_name=self.config.name,
         )
         if scope:
-            turn = replace(turn, companion_topic=scope.topic)
+            turn = replace(
+                turn,
+                companion_topic=scope.topic,
+                companion_timezone=scope.proactive.trigger.fired_at.tzinfo
+                if scope.proactive
+                else None,
+            )
         return partner_turn_context(turn)
 
     async def _run_turn(

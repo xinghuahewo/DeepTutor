@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import asdict, replace
 import hashlib
 import json
@@ -108,6 +109,7 @@ class CompanionInbox(EventQueue):
         payload: dict[str, Any],
         topic: str = COMPANION_SESSION_KEY,
         reserved: bool = False,
+        published_ids: Callable[[], set[str]] | None = None,
     ) -> Receipt:
         """同一来源的重发沿用原收件记录，输入版本只随新消息增长。"""
         if not submission_id.strip() or len(submission_id) > 256:
@@ -156,18 +158,30 @@ class CompanionInbox(EventQueue):
                 "SELECT version FROM topic_versions WHERE user_id=? AND companion_id=? AND topic=?",
                 scope,
             ).fetchone()[0]
-            # 跟进判断依赖最近的作答。下次领取会刷新输入版本，先丢弃尚未公开的旧判断。
-            stale = conn.execute(
-                "UPDATE events SET turn_content=NULL,detail='',"
-                " status=CASE WHEN status='turn_done' THEN 'pending' ELSE status END"
-                " WHERE user_id=? AND companion_id=? AND topic=? AND (trigger_type IN ('follow_up_due','heartbeat_due')"
-                " OR (trigger_type='agreement_due' AND json_extract(payload_json,'$.delivery')='conditional'))"
+            # 重新领取会刷新输入版本。先撤下本频道尚未发布的草稿及其跟进提议，保留授权。
+            drafts = conn.execute(
+                "SELECT event_id FROM events"
+                " WHERE user_id=? AND companion_id=? AND topic=?"
+                " AND trigger_type IN ('agreement_due','follow_up_due','heartbeat_due')"
                 " AND status IN ('running','turn_done') AND turn_content IS NOT NULL"
-                " AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.event_id=events.event_id AND o.web_at_ms IS NOT NULL)"
-                " RETURNING event_id",
+                " AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.event_id=events.event_id AND o.web_at_ms IS NOT NULL)",
                 scope,
             ).fetchall()
+            # 会话文件可能已写入，SQLite 回执还没提交。只有存在待核对的草稿时才读频道。
+            visible = published_ids() if drafts and published_ids else set()
+            stale = [row for row in drafts if delivery_message_id(row["event_id"]) not in visible]
+            conn.executemany(
+                "UPDATE events SET turn_content=NULL,detail='',"
+                " status=CASE WHEN status='turn_done' THEN 'pending' ELSE status END"
+                " WHERE event_id=?",
+                stale,
+            )
             conn.executemany("DELETE FROM outbox WHERE event_id=? AND web_at_ms IS NULL", stale)
+            conn.executemany(
+                "UPDATE follow_ups SET after_minutes=NULL,reason=NULL,source_turn_id=NULL"
+                " WHERE source_event_id=?",
+                stale,
+            )
             conn.execute(
                 "INSERT INTO events (event_id,user_id,companion_id,topic,lane_key,kind,trigger_type,priority,"
                 " prompt,scheduled_at_ms,not_before_ms,created_at_ms,input_version,channel,session_key,payload_json,reserved_until_ms)"

@@ -79,6 +79,9 @@ def admit(msg: InboundMessage, scope: PartnerScope) -> Receipt:
         content=msg.content,
         payload=payload,
         reserved=True,
+        published_ids=lambda: session_store_for(scope.partner_id, msg.actor).published_ids(
+            scope.topic
+        ),
     )
     scheduler.wake_worker()
     return receipt
