@@ -1,6 +1,6 @@
 # 私人学伴总体架构
 
-[产品需求](PRD.md) · [开发路线图](ROADMAP.md) · [M7 后台委托架构图](tdd/07-background-tasks.md#1-后台委托架构图) · [M6 自主陪伴架构图](tdd/06-autonomy.md#1-自主陪伴架构图) · [M5 记忆系统架构图](tdd/05-memory.md#1-记忆系统架构图) · [M4 平级频道](tdd/04-channels.md) · [M3.5 基础架构收敛](tdd/03.5-runtime-convergence.md) · [学伴文档](README.md)
+[产品需求](PRD.md) · [开发路线图](ROADMAP.md) · [M8 集成与恢复架构图](tdd/08-integration-stability.md#1-集成与恢复架构图) · [M7 后台委托架构图](tdd/07-background-tasks.md#1-后台委托架构图) · [M6 自主陪伴架构图](tdd/06-autonomy.md#1-自主陪伴架构图) · [M5 记忆系统架构图](tdd/05-memory.md#1-记忆系统架构图) · [M4 平级频道](tdd/04-channels.md) · [M3.5 基础架构收敛](tdd/03.5-runtime-convergence.md) · [学伴文档](README.md)
 
 ## 1. 设计理念 · 大道至简，持续迭代
 
@@ -435,6 +435,18 @@ stateDiagram-v2
 2. 会话由 [PartnerSessionStore.project_turn](../../deeptutor/services/partners/sessions.py) 协调 JSONL 写入。文件锁和逐条稳定标识使重复投影能跳过已写记录。SQLite 和 JSONL 分别持久化，故障恢复可重放投影。
 3. 飞书通知只领取 Web 已发布且事件已提交的消息。明确失败按原消息标识重试。超时或缺少回执时进入 `unknown`，等待核对。
 4. 进程恢复只接管已失去有效执行权的工作。Web 已可见时补记事件完成，随后只推进渠道通知。详见 [M2 执行与恢复](tdd/02-partner-runtime.md) 和 [M3 约定与交付](tdd/03-agreements-delivery.md)。
+
+### M8 如何验证整条链路？
+
+晚上八点，到了出线代题的时间，毕设表格也整理好了。小林一边在 Web 追问表格，一边在飞书引用上一道线代题。把服务停在“Web 已保存，飞书回执还没回来”的时刻，再从同一份数据启动。
+
+沿着[集成与恢复架构图](tdd/08-integration-stability.svg)核对三件事。
+
+1. **这是谁的哪件事？** 用账户、学伴和频道确定归属。飞书引用按原消息回执找题，任务用完成事件回到委托频道。
+2. **哪一步已经完成？** 用事件编号找到执行结果，再用消息编号核对会话和外部通知。输入未变时复用已保存的候选。频道已经写入原文时，沿用原文并补登记首次可见时间。回执未知时保留未知状态。
+3. **现在还应该做吗？** 恢复时再查执行权、输入版本和当前授权。用户已经取消的工作、被新要求取代的结果和已失效的通知各有对应的处理位置。
+
+最容易混淆的是两次写入之间的空隙。小林说“换个主题”时，草稿还没公开，就连同跟进提议一起撤下。如果她已经看到了原题，频道文件就可能比数据库回执早一步。收件时先核对原消息编号，这样飞书收到的题和 Web 上的一致。见[两种顺序的回归测试](../../tests/services/partners/test_companion_integration.py)和[实测记录](tdd/08-integration-stability.md#7-验收记录)。
 
 ## 10. 设计决策与后续验证
 

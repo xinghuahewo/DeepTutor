@@ -1,0 +1,137 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1480" height="866" viewBox="0 0 1480 866" role="img" aria-labelledby="title desc" xml:lang="zh-CN">
+  <title id="title">M8 集成与恢复架构图。服务在晚上八点重启，学伴从哪里继续？</title>
+  <desc id="desc">从左到右，用户的消息、到期事件和后台任务的完成信都进入持久化收件箱。学伴在原频道处理，需要主动交付的答复先写入 Outbox，再发布到 Web，按绑定通知飞书。图下方的四个编号说明服务分别在执行、保存、发布、通知时中断后怎样恢复。</desc>
+  <defs>
+    <style>
+      text { font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", Arial, sans-serif; fill: #183449 }
+      .title { font-weight: 650; font-size: 39px }
+      .intro { font-size: 22px; fill: #496479 }
+      .meta { font-size: 19px; font-weight: 550; fill: #496479 }
+      .group { font-size: 24px; font-weight: 600 }
+      .label { font-size: 22px; font-weight: 600 }
+      .body { font-size: 19px; fill: #39546a }
+      .sub { font-size: 18px; fill: #425f77 }
+      .center { text-anchor: middle }
+      .blue { fill: #1b598b }
+      .teal { fill: #126554 }
+      .ink { fill: #8a4218 }
+      .source { fill: #fff; stroke: #c9d6df; stroke-width: 1.5 }
+      .inbox { fill: #fff; stroke: #97beda; stroke-width: 1.5 }
+      .deliver { fill: #fff; stroke: #95c9b9; stroke-width: 1.5 }
+      .icon { stroke: #48677e; stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; fill: none }
+      .flow { stroke: #426b8d; stroke-width: 2.7; fill: none; marker-end: url(#arrow) }
+      .out { stroke: #207b67; stroke-width: 2.7; fill: none; marker-end: url(#green) }
+      .num { font: 600 19px "Helvetica Neue", Arial, sans-serif; text-anchor: middle; fill: white }
+    </style>
+    <marker id="arrow" markerWidth="5" markerHeight="5" refX="9" refY="5" orient="auto" viewBox="0 0 10 10"><path d="M0 0L10 5L0 10Z" fill="#426b8d"/></marker>
+    <marker id="green" markerWidth="5" markerHeight="5" refX="9" refY="5" orient="auto" viewBox="0 0 10 10"><path d="M0 0L10 5L0 10Z" fill="#207b67"/></marker>
+    <g id="n1"><circle r="16" fill="#b7561b"/><text class="num" y="6.5">1</text></g>
+    <g id="n2"><circle r="16" fill="#b7561b"/><text class="num" y="6.5">2</text></g>
+    <g id="n3"><circle r="16" fill="#b7561b"/><text class="num" y="6.5">3</text></g>
+    <g id="n4"><circle r="16" fill="#b7561b"/><text class="num" y="6.5">4</text></g>
+  </defs>
+  <rect width="1480" height="866" fill="#fff"/>
+  <text x="42" y="63" class="title">服务在晚上八点重启，学伴从哪里继续？</text>
+  <text x="43" y="108" class="intro">到了出线代题的时间，毕设表格刚整理好，小林还在两端发消息。沿着编号看每一步留下了什么。</text>
+  <text x="1438" y="61" class="meta" text-anchor="end">M8　集成与稳定性</text>
+
+  <!-- 三种来源共用同一收件箱 -->
+  <rect x="40" y="148" width="290" height="440" rx="20" fill="#f1f5f8"/>
+  <rect x="386" y="148" width="574" height="440" rx="20" fill="#eaf3fb"/>
+  <rect x="1016" y="148" width="424" height="440" rx="20" fill="#e8f6f1"/>
+  <text x="64" y="193" class="group">哪些事同时发生</text>
+  <text x="410" y="193" class="group blue">收件箱如何安排执行</text>
+  <text x="1040" y="193" class="group teal">新题和表格怎样送达</text>
+
+  <g>
+    <rect x="62" y="220" width="246" height="90" rx="12" class="source"/>
+    <g class="icon" transform="translate(94 265)">
+      <circle r="15"/><path d="M0 -9V0L7 4"/>
+    </g>
+    <text x="124" y="256" class="label">定时器到点</text>
+    <text x="124" y="286" class="sub">出新题、检查进展</text>
+    <rect x="62" y="342" width="246" height="90" rx="12" class="source"/>
+    <g class="icon" transform="translate(94 387)">
+      <path d="M-15 -8Q-15 -13 -10 -13H10Q15 -13 15 -8V5Q15 10 10 10H-3L-11 16V10Q-15 10 -15 5Z"/>
+      <path d="M-7 -4H7M-7 2H3"/>
+    </g>
+    <text x="124" y="378" class="label">Web 和飞书</text>
+    <text x="124" y="408" class="sub">追问表格、引用旧题</text>
+    <rect x="62" y="464" width="246" height="90" rx="12" class="source"/>
+    <g class="icon" transform="translate(94 509)">
+      <rect x="-13" y="-15" width="26" height="30" rx="4"/><path d="M-7 0L-2 5L7 -5"/>
+    </g>
+    <text x="124" y="500" class="label">后台任务完成</text>
+    <text x="124" y="530" class="sub">结果交回毕设频道</text>
+  </g>
+
+  <!-- 频道与任务使用同一套领取规则 -->
+  <path d="M309 265H407" class="flow"/>
+  <path d="M309 387H407" class="flow"/>
+  <path d="M309 509H407" class="flow"/>
+  <rect x="410" y="220" width="213" height="334" rx="12" class="inbox"/>
+  <text x="516.5" y="262" class="label center blue">持久化 Inbox</text>
+  <path d="M431 283H602M431 448H602" stroke="#d1e1ed" stroke-width="1.6"/>
+  <text x="432" y="320" class="body">线代频道</text>
+  <g fill="#598ab5">
+    <rect x="539" y="304" width="26" height="18" rx="4"/><rect x="573" y="304" width="26" height="18" rx="4"/>
+  </g>
+  <text x="432" y="373" class="body">毕设频道</text>
+  <g fill="#598ab5">
+    <rect x="522" y="357" width="21" height="18" rx="4"/><rect x="550" y="357" width="21" height="18" rx="4"/><rect x="578" y="357" width="21" height="18" rx="4"/>
+  </g>
+  <text x="432" y="426" class="body">任务通道</text>
+  <rect x="573" y="410" width="26" height="18" rx="4" fill="#fff" stroke="#598ab5" stroke-dasharray="4 3" stroke-width="2"/>
+  <text x="516.5" y="487" class="body center">同频道依次处理</text>
+  <text x="516.5" y="521" class="body center">任务可独立执行</text>
+
+  <path d="M624 265H682" class="flow"/>
+  <rect x="685" y="220" width="251" height="168" rx="12" fill="#fff" stroke="#4782b0" stroke-width="2"/>
+  <use href="#n1" x="715" y="264"/>
+  <text x="743" y="272" class="label blue">执行器领信</text>
+  <text x="810.5" y="319" class="body center">核对权限和最新输入</text>
+  <text x="810.5" y="351" class="body center">学伴处理这一轮</text>
+  <path d="M810.5 389V435" class="flow"/>
+  <rect x="685" y="438" width="251" height="116" rx="12" class="inbox"/>
+  <text x="810.5" y="476" class="body center">对话可直接回复</text>
+  <path d="M707 495H914" stroke="#d1e1ed" stroke-width="1.5"/>
+  <text x="810.5" y="530" class="body center">检查可静默或稍后复查</text>
+
+  <!-- 主动投递先在频道发布，后通知已绑定的私聊 -->
+  <path d="M937 265H1037" class="out"/>
+  <rect x="1040" y="220" width="376" height="90" rx="12" class="deliver"/>
+  <use href="#n2" x="1074" y="265"/>
+  <text x="1106" y="257" class="label teal">写入 Outbox</text>
+  <text x="1106" y="287" class="body">正文和待投递记录一起保存</text>
+  <path d="M1228 311V339" class="out"/>
+  <rect x="1040" y="342" width="376" height="90" rx="12" class="deliver"/>
+  <use href="#n3" x="1074" y="387"/>
+  <text x="1106" y="379" class="label teal">在 Web 发布</text>
+  <text x="1106" y="409" class="body">按消息编号写入原频道</text>
+  <path d="M1228 433V461" class="out"/>
+  <rect x="1040" y="464" width="376" height="90" rx="12" class="deliver"/>
+  <use href="#n4" x="1074" y="509"/>
+  <text x="1106" y="501" class="label teal">通知飞书私聊</text>
+  <text x="1106" y="531" class="body">复核绑定，发送并记录回执</text>
+
+  <!-- 编号与上方的四个中断位置一一对应 -->
+  <text x="43" y="650" class="group ink">如果在这里中断</text>
+  <path d="M241 642H1438" stroke="#e7d8cf" stroke-width="1.5"/>
+  <path d="M380 690V820M739 690V820M1097 690V820" stroke="#e6e0dc" stroke-width="1.5"/>
+  <use href="#n1" x="60" y="714"/>
+  <text x="88" y="722" class="label">刚领信，还没存结果</text>
+  <text x="44" y="770" class="body">租约到期后接管可重试的工作。</text>
+  <text x="44" y="803" class="body">若工具可能已执行，先核对。</text>
+  <use href="#n2" x="426" y="714"/>
+  <text x="454" y="722" class="label">答复已经保存</text>
+  <text x="410" y="770" class="body">检查用户有没有改口。</text>
+  <text x="410" y="803" class="body">仍然有效，就用原答复发布。</text>
+  <use href="#n3" x="785" y="714"/>
+  <text x="813" y="722" class="label">原频道已有消息</text>
+  <text x="769" y="770" class="body">按消息编号补记发布状态。</text>
+  <text x="769" y="803" class="body">频道里只保留一份。</text>
+  <use href="#n4" x="1143" y="714"/>
+  <text x="1171" y="722" class="label">已向飞书发送请求</text>
+  <text x="1127" y="770" class="body">明确失败，按原编号重试。</text>
+  <text x="1127" y="803" class="body">送达未知，等待核对。</text>
+</svg>

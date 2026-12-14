@@ -148,8 +148,8 @@ sequenceDiagram
 ### 当前链路
 
 1. **Web 收件。** [`start_web_turn`](../../../deeptutor/services/partners/manager.py#L1358) 先通过 `admit` 持久化消息，再由 [`_drive_web_turn`](../../../deeptutor/services/partners/manager.py#L1499) 调用 [`process_message`](../../../deeptutor/services/partners/runtime.py#L478)。WebSocket [断开时停止订阅](../../../deeptutor/api/routers/partners.py#L2277)，服务端的 `LiveTurn` 可以继续。
-2. **取得执行权。** [`submit_user`](../../../deeptutor/services/partners/companion_runtime.py#L87) 复用收件记录，调用 `claim_next`，再交给 [`Scheduler.execute`](../../../deeptutor/services/companion/scheduler.py#L82) 续租、执行和确认。
-3. **执行对话。** [`execute_user`](../../../deeptutor/services/partners/companion_runtime.py#L126) 通过 [`PartnerRunner._run_turn`](../../../deeptutor/services/partners/runtime.py#L691) 进入公共 Agent Loop。当前同频道的下一条输入会被这轮读取，或等待下一轮。学伴用 `delegate_task` 登记任务，收到编号即可回复，频道随后可以处理下一条消息。
+2. **取得执行权。** [`submit_user`](../../../deeptutor/services/partners/companion_runtime.py#L90) 复用收件记录，调用 `claim_next`，再交给 [`Scheduler.execute`](../../../deeptutor/services/companion/scheduler.py#L82) 续租、执行和确认。
+3. **执行对话。** [`execute_user`](../../../deeptutor/services/partners/companion_runtime.py#L129) 通过 [`PartnerRunner._run_turn`](../../../deeptutor/services/partners/runtime.py#L702) 进入公共 Agent Loop。当前同频道的下一条输入会被这轮读取，或等待下一轮。学伴用 `delegate_task` 登记任务，收到编号即可回复，频道随后可以处理下一条消息。
 4. **后台执行。** [`TaskService.delegate`](../../../deeptutor/services/companion/tasks.py#L83) 在同一事务里创建任务和首封信。[`run_worker`](../../../deeptutor/services/companion/scheduler.py#L203) 领取后经 `_run_task → TaskService.open → run_task` 启动一次私有 Turn。执行者得到了委托材料和任务自己的进度。
 5. **原频道交付。** [`TaskService.commit`](../../../deeptutor/services/companion/tasks.py#L265) 保存结果并确认任务事件。[`_report_task`](../../../deeptutor/services/companion/runtime.py#L206) 处理回信时，用学伴的身份整理结果。交付回合只读已保存成果，工具列表为空。`record_turn → publish → flush` 先保存候选、写入 Web，再通知已绑定的私聊。
 
@@ -158,8 +158,8 @@ sequenceDiagram
 | 需要核对什么 | 看哪里 |
 | --- | --- |
 | 谁可以委托、追加和取消 | [四个工具](../../../deeptutor/capabilities/partner/tasks.py)只在私人学伴的用户回合挂载。[任务服务](../../../deeptutor/services/companion/tasks.py)从持有租约的消息取得账户、学伴、频道和工作区。`list_tasks` 分开返回当前频道最近的 30 项委托和本轮已完成的工具，指定编号时可以查单项 |
-| 后台看得到什么 | [`run_task`](../../../deeptutor/services/partners/companion_runtime.py#L254)重建账户和工作区，默认历史为空。`message_ids` 从本轮输入及本频道最近 200 条消息取指定内容，`file_ids` 从已有附件索引取已提取的文本。交接时保存快照，文件路径不能充当引用 |
-| 怎样接着做 | [`PartnerLoopPipeline._dispatch_tool_calls`](../../../deeptutor/capabilities/partner/pipeline.py#L83) 在每一批工具返回后保存配对的参数、结果和文件引用。`include_progress` 交接本轮用户输入和此前完成的批次。后台后续的步骤写入 `background_tasks.progress_json` |
+| 后台看得到什么 | [`run_task`](../../../deeptutor/services/partners/companion_runtime.py#L257)重建账户和工作区，默认历史为空。`message_ids` 从本轮输入及本频道最近 200 条消息取指定内容，`file_ids` 从已有附件索引取已提取的文本。交接时保存快照，文件路径不能充当引用 |
+| 怎样接着做 | [`PartnerLoopPipeline._dispatch_tool_calls`](../../../deeptutor/capabilities/partner/pipeline.py#L85) 在每一批工具返回后保存配对的参数、结果和文件引用。`include_progress` 交接本轮用户输入和此前完成的批次。后台后续的步骤写入 `background_tasks.progress_json` |
 | 如何调用已有执行能力 | [`PartnerRunner._build_context`](../../../deeptutor/services/partners/runtime.py) 复用已开放的工具。指定 `subagent_id` 时核验工作区连接，通过已有的 [SubagentCapability](../../../deeptutor/capabilities/subagent/capability.py) 调用。连接的执行记录按任务隔离，用户侧仍只有原频道 |
 | 如何接收新要求 | [`read_inbox`](../../../deeptutor/agents/loop/loop_host.py#L118) 在请求模型前调用 `TaskRun.drain`。`task_update` 处于 `input` 状态，当前执行者按顺序读取。`revision` 是最新收到的要求版本，`applied` 是执行者已读取的版本。提交时发现版本落后就重新排队 |
 | 为什么一条结果只出现一次 | [`finish(conn=…)`](../../../deeptutor/services/companion/queue.py#L279) 和结果入队共用写事务。[收件箱](../../../deeptutor/services/companion/companion_inbox.py)核验当前回信编号和版本，[投递服务](../../../deeptutor/services/partners/companion_delivery.py)按稳定消息编号补写和重试。任务交付不消耗 M6 主动消息额度 |
