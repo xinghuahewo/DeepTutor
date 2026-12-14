@@ -11,8 +11,11 @@ from deeptutor.services.companion.agreements import agreement_id_for
 from deeptutor.services.companion.contracts import (
     COMPANION_SESSION_KEY,
     CompanionSettings,
+    FollowUp,
+    Trigger,
     delivery_message_id,
 )
+from deeptutor.services.companion.follow_ups import VALID_FOLLOW_UP, FollowUpService
 from deeptutor.services.companion.queue import (
     LEASE_MS,
     EventQueue,
@@ -26,9 +29,10 @@ from deeptutor.services.companion.schedule import parse_hhmm, zone
 class CompanionInbox(EventQueue):
     # 和结果写入共用同一条 UPDATE，避免检查后用户刚好插话或暂停。
     _FRESH = EventQueue._FRESH + (
-        " AND (trigger_type!='agreement_due' OR (input_version=COALESCE((SELECT version FROM topic_versions"
+        " AND (trigger_type NOT IN ('agreement_due','follow_up_due') OR (input_version=COALESCE((SELECT version FROM topic_versions"
         " WHERE user_id=events.user_id AND companion_id=events.companion_id AND topic=events.topic),0)"
         " AND NOT EXISTS (SELECT 1 FROM settings s WHERE s.companion_id=events.companion_id AND s.paused=1)))"
+        " AND (trigger_type!='follow_up_due' OR " + VALID_FOLLOW_UP + ")"
     )
 
     @staticmethod
@@ -39,6 +43,31 @@ class CompanionInbox(EventQueue):
             row["agreement_version"] = row["timer_revision"]
             row["prompt"] = json.loads(row["payload_json"])["content"]
         return row
+
+    def matches_agreement(self, trigger: Trigger, revision: int) -> bool:
+        """按事件编号核对这次领取的来源和内容。周期日程可以继续往前走。"""
+        event = self.get(trigger.event_id)
+        return (
+            event is not None
+            and event["status"] == "running"
+            and event["lease_until_ms"] > self._now_ms()
+            and event["trigger_type"] == trigger.trigger_type == "agreement_due"
+            and event["user_id"] == trigger.user_id
+            and event["companion_id"] == trigger.companion_id
+            and event["topic"] == COMPANION_SESSION_KEY
+            and event["agreement_id"] == trigger.agreement_id
+            and event["timer_revision"] == revision
+            and event["scheduled_at_ms"] == round(trigger.scheduled_at.timestamp() * 1000)
+            and event["prompt"] == trigger.prompt
+            and event["is_late"] == trigger.is_late
+        )
+
+    def can_notify(self, conn: sqlite3.Connection, event_id: str, trigger_type: str) -> bool:
+        """已发布的跟进沿用发布时的输入版本，重试通知前再次核对授权。"""
+        current = self._FRESH if trigger_type == "follow_up_due" else self._TIMER_CURRENT
+        return bool(
+            conn.execute("SELECT 1 FROM events WHERE event_id=?" + current, (event_id,)).fetchone()
+        )
 
     def enqueue_user(
         self,
@@ -82,6 +111,17 @@ class CompanionInbox(EventQueue):
                 "SELECT version FROM topic_versions WHERE user_id=? AND companion_id=? AND topic=?",
                 scope,
             ).fetchone()[0]
+            # 跟进判断依赖最近的作答。下次领取会刷新输入版本，先丢弃尚未公开的旧判断。
+            stale = conn.execute(
+                "UPDATE events SET turn_content=NULL,detail='',"
+                " status=CASE WHEN status='turn_done' THEN 'pending' ELSE status END"
+                " WHERE user_id=? AND companion_id=? AND topic=? AND trigger_type='follow_up_due'"
+                " AND status IN ('running','turn_done') AND turn_content IS NOT NULL"
+                " AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.event_id=events.event_id AND o.web_at_ms IS NOT NULL)"
+                " RETURNING event_id",
+                scope,
+            ).fetchall()
+            conn.executemany("DELETE FROM outbox WHERE event_id=? AND web_at_ms IS NULL", stale)
             conn.execute(
                 "INSERT INTO events (event_id,user_id,companion_id,topic,kind,trigger_type,priority,"
                 " prompt,scheduled_at_ms,not_before_ms,created_at_ms,input_version,channel,session_key,payload_json,reserved_until_ms)"
@@ -190,6 +230,7 @@ class CompanionInbox(EventQueue):
         learning_events: list[dict[str, Any]],
         *,
         projection: list[dict[str, Any]] | None = None,
+        follow_up: FollowUp | None = None,
     ) -> bool:
         """保存结果，继续持有执行权直到本次投递返回。"""
         with self._store.tx() as conn:
@@ -206,7 +247,9 @@ class CompanionInbox(EventQueue):
                     ),
                 ).rowcount
             )
-            if changed and event.trigger_type == "agreement_due" and content:
+            if changed and event.trigger_type in {"agreement_due", "follow_up_due"} and content:
+                if follow_up and event.trigger_type == "agreement_due":
+                    FollowUpService.save(conn, event, follow_up)
                 self.enqueue_delivery(conn, event)
             return changed
 

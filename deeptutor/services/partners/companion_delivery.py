@@ -124,7 +124,7 @@ class CompanionDeliveryService:
                 (now,),
             )
             batch = conn.execute(
-                "SELECT o.*,e.turn_content,e.timer_id,e.timer_revision FROM outbox o JOIN events e USING(event_id)"
+                "SELECT o.*,e.turn_content,e.trigger_type FROM outbox o JOIN events e USING(event_id)"
                 " WHERE o.im_status IN ('pending','retry') AND o.next_try_ms<=? AND e.status='delivered'"
                 " ORDER BY o.next_try_ms,o.rowid LIMIT 32",
                 (now,),
@@ -155,14 +155,8 @@ class CompanionDeliveryService:
                     (pid, target, row["linked_at"]),
                 ).fetchone()
                 or settings.paused
+                or not self.scheduler.queue.can_notify(conn, row["event_id"], row["trigger_type"])
                 or row["web_at_ms"] < _day(now, tz)[0]
-                or (
-                    row["timer_id"]
-                    and not conn.execute(
-                        "SELECT 1 FROM timers WHERE timer_id=? AND user_id=? AND companion_id=? AND revision=? AND status IN ('active','done')",
-                        (row["timer_id"], user_id, pid, row["timer_revision"]),
-                    ).fetchone()
-                )
             ):
                 state = "cancelled"
             elif in_quiet_hours(now, tz, settings.quiet_start, settings.quiet_end):
@@ -225,7 +219,7 @@ class CompanionDeliveryService:
                 and event.turn_done
                 and event.user_id == actor.id
                 and event.companion_id == companion_id
-                and event.trigger_type == "agreement_due"
+                and event.trigger_type in {"agreement_due", "follow_up_due"}
                 and delivery_message_id(event.event_id) == message_id
                 and queue.owns_current(conn, event)
             ):
@@ -252,7 +246,11 @@ class CompanionDeliveryService:
                 >= info.daily_cap
             ):
                 return DeliveryResult(False, "rate_limited", message_id=message_id)
-            history.project_turn(
+            if event.trigger_type == "follow_up_due" and not history.conversation_history(
+                COMPANION_SESSION_KEY, from_message_id=event.payload["source_message_id"]
+            ):
+                return DeliveryResult(False, "failed_fallback_web", error_code="source_unavailable")
+            previous = history.project_turn(
                 COMPANION_SESSION_KEY,
                 message_id,
                 [
@@ -262,12 +260,15 @@ class CompanionDeliveryService:
                         "channel": "web",
                         "metadata": {
                             "proactive": True,
+                            "web_at_ms": now,
                             "message_id": message_id,
                             "trigger_type": trigger_type,
                         },
                     }
                 ],
             )
+            # 会话文件已写入而 SQLite 尚未提交时，按首次可见时间补记。
+            visible_ms = (previous or {}).get("web_at_ms", now)
             target = conn.execute(
                 "SELECT * FROM delivery_target WHERE companion_id=? AND user_id=?",
                 (companion_id, actor.id),
@@ -275,7 +276,7 @@ class CompanionDeliveryService:
             conn.execute(
                 "UPDATE outbox SET web_at_ms=?,timezone=?,recipient=?,linked_at=?,im_status=? WHERE message_id=?",
                 (
-                    now,
+                    visible_ms,
                     timezone_name,
                     target["recipient"] if target else "",
                     target["linked_at"] if target else "",
@@ -283,6 +284,8 @@ class CompanionDeliveryService:
                     message_id,
                 ),
             )
+            if event.trigger_type == "agreement_due":
+                self.scheduler.follow_ups.schedule(conn, event, visible_ms, timezone_name)
         return DeliveryResult(True, "web_only", message_id=message_id)
 
 

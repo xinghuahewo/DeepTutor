@@ -223,8 +223,10 @@ class PartnerSessionStore:
             with open(self._path(session_key), "a", encoding="utf-8") as f:
                 f.write(line + "\n")
 
-    def project_turn(self, session_key: str, event_id: str, records: list[dict[str, Any]]) -> None:
-        """按收件标识补写可见历史。执行者退出后，接手者只补缺失的记录。"""
+    def project_turn(
+        self, session_key: str, event_id: str, records: list[dict[str, Any]]
+    ) -> dict[str, Any] | None:
+        """只补写缺失的记录。重放时返回已写入的首条消息元数据。"""
         from deeptutor.services.partners.manager import (
             _acquire_web_turn_lock,
             _release_web_turn_lock,
@@ -240,16 +242,21 @@ class PartnerSessionStore:
                     stream.seek(-1, 2)
                     if stream.read(1) != b"\n":
                         stream.write(b"\n")
-            present = {
-                (record.get("metadata") or {}).get("inbox_message_id")
-                for record in self._read_records(session_key, strict_io=True)
-            }
+            present = set()
+            previous = None
+            for record in self._read_records(session_key, strict_io=True):
+                metadata = record.get("metadata") or {}
+                key = metadata.get("inbox_message_id")
+                present.add(key)
+                if key == f"{event_id}:0":
+                    previous = metadata
             for index, record in enumerate(records):
                 key = f"{event_id}:{index}"
                 if key not in present:
                     attrs = dict(record)
                     attrs["metadata"] = {**(attrs.get("metadata") or {}), "inbox_message_id": key}
                     self.append(session_key, **attrs)
+            return previous
         finally:
             _release_web_turn_lock(lock)
 
@@ -323,9 +330,27 @@ class PartnerSessionStore:
         *,
         max_messages: int = _HISTORY_MAX_MESSAGES,
         max_chars: int = _HISTORY_MAX_CHARS,
+        from_message_id: str | None = None,
     ) -> list[dict[str, str]]:
         """Return trailing history in OpenAI message format, budget-capped."""
+        if from_message_id and self.is_archived(session_key):
+            return []
         records = [record for record in self._read_records(session_key) if record.get("content")]
+        first = []
+        if from_message_id:
+            for index, record in enumerate(records):
+                meta = record.get("metadata") or {}
+                if (
+                    record["role"] == "assistant"
+                    and meta.get("inbox_message_id") == f"{from_message_id}:0"
+                ):
+                    first = [{"role": "assistant", "content": str(record["content"])}]
+                    records = records[index + 1 :]
+                    max_chars -= len(first[0]["content"])
+                    max_messages -= 1
+                    break
+            else:
+                return []
         window = [
             {"role": str(r["role"]), "content": str(r["content"])}
             for r in records[-max_messages:]
@@ -339,7 +364,7 @@ class PartnerSessionStore:
                 break
             kept.append(message)
         kept.reverse()
-        return kept
+        return first + kept
 
     def messages(self, session_key: str, *, limit: int = 100) -> list[dict[str, Any]]:
         """Raw records (role/content/timestamp/...) for the history API."""

@@ -6,7 +6,6 @@ import pytest
 
 from deeptutor.services.companion import get_learning_snapshot, providers
 from deeptutor.services.companion.contracts import (
-    CompanionBrain,
     CompanionDelivery,
     DeliveryResult,
     LearningSnapshot,
@@ -14,7 +13,7 @@ from deeptutor.services.companion.contracts import (
     agreement_event_id,
     delivery_message_id,
 )
-from deeptutor.services.companion.mocks import MockBrain, MockDelivery
+from deeptutor.services.companion.mocks import MockCandidate, MockDelivery
 
 
 def _trigger(**overrides) -> Trigger:
@@ -68,9 +67,7 @@ def test_snapshot_prompt_is_clipped() -> None:
 
 
 def test_mocks_satisfy_protocols() -> None:
-    assert isinstance(MockBrain(), CompanionBrain)
     assert isinstance(MockDelivery(), CompanionDelivery)
-    assert isinstance(providers.TemplateBrain(), CompanionBrain)
     assert isinstance(providers.PartnerDeliveryAdapter(), CompanionDelivery)
 
 
@@ -92,10 +89,15 @@ async def test_mock_delivery_is_idempotent_and_caps() -> None:
 
 
 @pytest.mark.asyncio
-async def test_template_brain_mentions_lateness() -> None:
-    result = await providers.TemplateBrain().run_turn("c1", _trigger(is_late=True))
-    assert "背单词" in (result.content or "")
-    assert "晚了" in (result.content or "")
+async def test_candidate_distinguishes_reply_silence_and_superseded_input() -> None:
+    trigger = _trigger(is_late=True)
+    candidate = MockCandidate()
+    result = await candidate(trigger, lambda: True)
+    assert result.outcome == "reply" and trigger.prompt in result.content
+    assert candidate.calls[0].is_late
+    candidate.reply = lambda _: None
+    assert (await candidate(trigger, lambda: True)).outcome == "silent"
+    assert (await candidate(trigger, lambda: False)).outcome == "superseded"
 
 
 @pytest.mark.asyncio
@@ -117,9 +119,9 @@ async def test_adapter_without_module_c_fails_softly() -> None:
 def test_registration_replaces_defaults() -> None:
     providers.reset_providers()
     try:
-        assert isinstance(providers.get_brain(), providers.TemplateBrain)
-        brain = MockBrain()
-        providers.register_brain(brain)
-        assert providers.get_brain() is brain
+        assert isinstance(providers.get_delivery(), providers.PartnerDeliveryAdapter)
+        delivery = MockDelivery()
+        providers.register_delivery(delivery)
+        assert providers.get_delivery() is delivery
     finally:
         providers.reset_providers()

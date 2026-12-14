@@ -9,6 +9,7 @@ from deeptutor.core.stream import StreamEventType
 from deeptutor.runtime.turn_engine import TurnEngine
 from deeptutor.services.companion.module_service import get_scheduler
 
+from .test_companion_turns import daily as daily
 from .test_companion_turns import model as model
 from .test_companion_turns import owner as owner
 from .test_companion_turns import runner as runner
@@ -450,27 +451,11 @@ async def test_web_default_is_proactive_main(owner, runner, model):
 
 @pytest.mark.asyncio
 async def test_daily_question_starts_from_current_evidence_without_carrying_over_yesterdays_hint(
-    owner, runner, model
+    owner, runner, daily, model
 ):
-    from datetime import datetime, timezone
-
-    from deeptutor.services.companion.contracts import LearningSnapshot, Trigger, agreement_event_id
-    from deeptutor.services.companion.management import AgreementRequest, manage_agreement
+    from deeptutor.services.companion.contracts import LearningSnapshot
     from deeptutor.services.partners.interaction import session_store_for
 
-    item = manage_agreement(AgreementRequest(**DAILY))
-    agreement = get_scheduler().agreements.get(owner.id, item["agreement_id"])
-    when = datetime.fromtimestamp(agreement.next_run_at_ms / 1000, tz=timezone.utc)
-    event = Trigger(
-        agreement_event_id(agreement.agreement_id, agreement.next_run_at_ms),
-        "agreement_due",
-        runner.partner_id,
-        owner.id,
-        agreement.agreement_id,
-        agreement.spec.content,
-        when,
-        when,
-    )
     store = session_store_for(runner.partner_id, owner)
     yesterday = "昨天的练习是特征值题，先看行和。"
     store.project_turn(
@@ -480,7 +465,7 @@ async def test_daily_question_starts_from_current_evidence_without_carrying_over
     )
     client = model([{"content": "矩阵 A 只有一个元素 1，秩是多少？", "finish_reason": "stop"}])
     await runner.run_proactive(
-        event, is_current=lambda: True, snapshot=LearningSnapshot(owner.id, when)
+        daily, is_current=lambda: True, snapshot=LearningSnapshot(owner.id, daily.fired_at)
     )
     assert yesterday not in str(client.calls[0]["messages"])
     assert store.messages("companion:main")[0]["content"] == yesterday

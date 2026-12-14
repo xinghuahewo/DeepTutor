@@ -12,7 +12,9 @@
 
 学伴要读的材料、要做的判断、最后说的话都会变。两种委托对系统的要求却很相似。用户关掉网页，安排得保留下来。八点到了，系统得知道把这件事交给谁。执行中途服务重启，还得知道从哪里继续。
 
-以调度为例，**先让一个普通事件跑通**。它能按时触发，重复提交只排一次队，中断后能恢复。再把学伴的约定接进来。调度器只需知道何时触发、交给谁处理。选哪道题、怎样讲解、此刻是否适合打扰用户，都由学伴判断。
+以调度为例，**先让一个普通事件跑通**。它能按时触发，重复提交只排一次队，中断后能恢复。再把学伴的约定接进来。Scheduler 扫描到期的安排，Worker 领取事件，调用对应的处理函数。选哪道题、怎样讲解、此刻是否适合打扰用户，都由学伴判断。
+
+引入新机制前先看 Claude 公开的设计，再查 DeepTutor 已经具备的能力。只有现有机制解决不了具体问题时，才增加一层实现。第 4 节用两种定时安排说明这个取舍。
 
 ### 为什么删掉了“任务类别”
 
@@ -42,7 +44,7 @@
 | 用户的新要求 | 变化在哪里 | 设计选择 |
 | --- | --- | --- |
 | “每周日晚上八点，帮我总结这一周。” | 事项和频率变了 | 复用每周日程和约定到期事件。学伴侧要验证能否取得这一周的学习记录 |
-| “今天这道题你可以再跟进一次。” | 授权学伴决定何时回来查看进展 | M3.5 拟用一次性定时器回到原会话，读取题目和后续回复，再决定是否联系 |
+| “今天这道题你可以再跟进一次。” | 授权学伴决定何时回来查看进展 | M3.5 在主会话验证一次授权。服务端绑定本次练习，学伴提出时间，到点后根据最新作答决定是否联系 |
 | “每周都检查一下，有值得读的论文再告诉我。” | 到点检查和通知用户有了不同条件 | 后续复用每周触发。学伴判断论文是否值得读，按约定决定要不要发消息 |
 | “改成每月一号晚上八点。” | 现有日程只支持单次、每日和每周 | 若要支持按月重复，就给通用日程补上按月计算的能力。出题和总结都能使用 |
 
@@ -50,81 +52,59 @@
 
 ## 4. 总体架构
 
-读图时可以沿着小林第三天的经历走一遍。八点到了，定时器把“该出题了”放进收件箱。小林发来的“今晚算了”也进了同一个收件箱。**用户的新消息一入队就生效。** 即使模型已经开始出题，学伴也能在提交前发现她改了主意。
+**什么触发一次执行，执行时用到什么，结束后留下什么？** 沿着这三个问题读图。Claude 文中的一次 Run 对应 DeepTutor 的一次 Turn。Session 是能接着聊的会话，一段会话里可以有很多次 Turn。
 
-图中展示目标架构。当前已接入用户消息和约定到期。虚线表示拟新增的路径，其中从投递回到定时器的连线是 [M3.5 的授权跟进](tdd/03.5-runtime-convergence.md#4-学伴怎样安排下一次跟进)。主会话和 Web 投递已在本地验证，飞书私聊使用模拟通道验证，真实收发待验收。多频道和共享记忆的进度见[路线图](ROADMAP.md)。
+下图是目标架构。主会话的出题、跟进和 Web 投递已在隔离账户验证。一次授权由服务端提供。飞书私聊使用模拟通道验证，真实收发待验收。虚线标出后续的事件来源。扫描和消费已分成两个循环，运行在同一个进程中。见[路线图](ROADMAP.md)。
 
 ```mermaid
-%%{init: {"flowchart": {"nodeSpacing": 18, "rankSpacing": 48, "padding": 9, "curve": "basis"}}}%%
+%%{init: {"flowchart": {"subGraphTitleMargin":{"bottom":12,"top":5}, "nodeSpacing": 26, "rankSpacing": 29, "padding": 8, "curve": "basis"}}}%%
 flowchart TB
-    TM[("timers · 定时安排")]
-    subgraph Entry["交互入口"]
-        WEB[Web]
-        IM[微信 / 飞书等 IM]
-        CHAT[普通 Chat]
+    subgraph Start["什么触发一次 Turn"]
+        A["用户约定 · Schedule"] --> T[("timers · 未来的安排")]
+        F["一次授权跟进 · Follow-up"] --> T
+        T --> S["Scheduler · 到期入队"] --> I[("Event Inbox · 持久收件箱")]
+        U["Web / IM 用户消息"] --> I
+        E["学习事件、Heartbeat<br/>后台任务完成"] -.-> I
     end
-    WEB & IM --> U
-    CHAT -->|登记约定| TM
-    TM -->|到期扫描| A
-
-    subgraph Events["事件来源"]
-        U[用户消息]
-        A[定时事件]
-        L[学习事件]
-        H[Heartbeat]
-        T[后台任务完成]
+    subgraph Run["一次 Turn 怎样执行"]
+        W["Worker 领取事件<br/>按类型调用处理函数"] --> H["目标会话中的一次 Turn<br/>Harness + Agent Loop"]
+        M[("记忆、学习资料<br/>与会话记录")] <--> H
+        P["工具与执行能力<br/>逐次检查权限"] <--> H
     end
-
-    subgraph Runtime["Partner Runtime · 外层 Loop"]
-        IN[("events · 持久化 Inbox")]
-        S[全局调度器 · 领取与分发]
-        G["学伴处理函数<br/>权限与执行条件检查"]
-        SESSION[频道与会话管理]
-        CTX[上下文组装]
-        IN --> S --> G --> SESSION --> CTX
+    I --> W
+    subgraph End["本轮留下什么"]
+        K["Worker 复核并保存结果"] --> R["对话回复与历史"]
+        K --> O["主动消息 · Outbox"]
+        K --> Q["静默结束"]
+        R & O --> V["用户 · Web / IM"]
     end
-    U & A --> IN
-    L & H & T -.-> IN
-
-    MEM[("共享记忆 · 用户画像<br/>会话历史 · 学习资料与记录<br/>约定与任务")]
-    MEM -->|按需读取| CTX
-
-    subgraph Harness["Partner Harness"]
-        PC[PartnerCapability]
-        PP[PartnerLoopPipeline]
-        EXT[PartnerExtension]
-        PRO[PartnerProactiveExtension]
-        PC --> PP
-        EXT & PRO --> PP
-    end
-    CTX --> PC
-
-    subgraph Engine["DeepTutor 公共执行能力"]
-        LOOP[Agent Loop]
-        MODEL[LLM]
-        TOOLS[Tools]
-        CAP[Capabilities]
-        SUB[SubAgent]
-        LOOP <--> MODEL
-        LOOP <--> TOOLS
-        LOOP --> CAP
-        LOOP --> SUB
-    end
-    PP --> LOOP
-
-    LOOP --> RESULT[执行结果]
-    RESULT --> CHECK[有效性检查与保存]
-    CHECK --> OUT[Outbox]
-    CHECK --> WRITE["更新历史、约定与任务"]
-    OUT --> PUBLIC["Web / IM"]
-    OUT -.->|"M3.5 · 确认可见后登记跟进"| TM
+    H --> K
+    O -->|"原题可见时登记跟进"| T
+    V -->|用户回复| I
+    classDef store fill:#edf5ff,stroke:#4477a6,color:#173b60
+    classDef turn fill:#fff2de,stroke:#c66a22,color:#743a11,stroke-width:2px
+    class T,I,M store
+    class H turn
+    style Start fill:#f2f6fa,stroke:#ced9e1,color:#23374c
+    style Run fill:#fdf7ee,stroke:#e8d8c2,color:#54360e
+    style End fill:#f2f8f5,stroke:#cbded5,color:#224431
+    classDef default fill:#ffffff,stroke:#8a9ba8,color:#213547
 ```
 
-在图的中间，调度器把事件交给学伴。到这里，问题从“现在轮到谁”变成了“这件事现在还应该做吗，应该怎么做”。学伴核对约定、免打扰时段和额度，再决定是否启动一轮执行。
+小林在普通 Chat 或私人学伴里约好每晚八点出题，系统把时间和事项存进 `timers`。八点到了，Scheduler 把本次到期事件写进 Inbox，Worker 领取后交给学伴。学伴核对约定、联系权限和学习记录，再决定本轮怎么做。
 
-图的下半段把**生成内容**和**交给用户**分开。题目通过最后一次检查才会进入主会话。如果随后飞书明确返回发送失败，投递层可以拿原题重试，省去重新出题，也让两端的题目保持一致。
+如果小林允许再跟进一次，学伴可以在出题时提出半小时后回来看看。原题在 Web 可见时，系统才登记这次跟进。半小时后，Worker 在原会话开启**新的 Turn**，查看小林是否已经答完。问题已解决就静默结束。两轮之间模型可以停止运行。
 
-图中还有一条回到定时器的路。假设小林同意学伴跟进今天的练习，学伴在出题时可以提出半小时后再看一次。学伴收到原题的可见回执后登记跟进。半小时后学伴重新看这道题和小林的回复，已经解决就静默结束。等待期间无需保留正在运行的模型。
+### 为什么两种 Timer 都经过 Inbox？
+
+[Anthropic 的两张架构图](https://claude.com/resources/articles/building-always-on-agents)对应两种部署方式。区别在于谁负责按时启动运行。
+
+| 方案 | 用户约定到期 | 学伴跟进到期 |
+| --- | --- | --- |
+| Claude Managed Agents | 托管的 [Scheduled Deployments](https://platform.claude.com/docs/en/managed-agents/scheduled-deployments) 可直接启动 Session，绕过应用侧 Inbox | 应用保存定时器，到期入队，再定位会话 |
+| DeepTutor 采用自建方案 | 已接入。Worker 从 Inbox 领取 `agreement_due`，履行这次约定 | [已在主会话验证](tdd/03.5-runtime-convergence.md#4-学伴怎样安排下一次跟进)。Worker 从同一个 Inbox 领取 `follow_up_due`，回到来源会话复核进展 |
+
+DeepTutor 已有自己的执行引擎。两条路径共用一张 `timers` 表、同一套领取和恢复规则。这样，小林在出题或跟进期间说“今晚算了”，都能用同一个主题的输入版本拦下过时的结果。**Schedule 表示用户的安排，Scheduler 是扫描所有定时器的程序。**
 
 ## 5. 共用执行引擎
 
@@ -134,14 +114,16 @@ DeepTutor 已经能完成一轮推理和工具调用。学伴需要补上两件�
 
 [AgenticLoopPipeline.run](../../deeptutor/agents/loop/pipeline.py) 组装工具和模型配置。默认路径由 [AgentLoop.run](../../deeptutor/agents/loop/agent_loop.py) 装入资料与扩展上下文，再经 [AgentLoopHost](../../deeptutor/agents/loop/loop_host.py) 和 [Python 调度器](../../deeptutor/agents/loop/python_scheduler.py) 执行模型请求、工具调用、结束检查和预算控制。公共层继续负责模型协议、成本、工具分发和恢复。其他引擎路径需单独验证钩子行为。
 
-标准 Chat 入口已有 [TurnApplicationService](../../deeptutor/app/service.py) 协调持久 Turn、取消和回放。私人学伴沿用 `TurnEngine` 和 `TurnInbox`。一轮可能消费多条输入，主动候选还需要等待交付决定。[CompanionInbox](../../deeptutor/services/companion/companion_inbox.py) 保存消费关系与结果，[PartnerSessionStore.project_turn](../../deeptutor/services/partners/sessions.py) 负责写入可见记录。普通 Chat 的应用服务继续管理自己的会话。
+标准 Chat 入口已有 [TurnApplicationService](../../deeptutor/app/service.py) 协调持久 Turn、取消和回放。私人学伴沿用 `TurnEngine` 和 `TurnInbox`。一轮可能消费多条输入，主动候选还需要等待交付决定。[CompanionInbox](../../deeptutor/services/companion/companion_inbox.py) 保存消费关系与结果，[PartnerSessionStore.project_turn](../../deeptutor/services/partners/sessions.py) 负责写入可见记录。两种路径的恢复能力见[第 7 节](#收件箱事件和会话事件)。
 
 ### 5.2 Partner Harness
 
-同一道题，出题和讲题需要的材料不同。到期出题时，学伴读本次约定和当前学习快照。小林回复“我觉得是 3”时，学伴读主会话历史，找到她正在回答的题目。联测中曾把昨天的对话一起带进出题请求，结果学伴接着给旧题补提示。现在这两条路径分别准备上下文，共用执行引擎。详见[回归用例](../../tests/services/partners/test_companion_agreements.py)和 [M1 技术设计](tdd/01-partner-harness.md)。
+同一道题会经过三次不同的判断。到期出题时，学伴读本次约定和学习快照。小林回复“我觉得是 3”时，学伴读主会话历史。获准跟进时，学伴按原题消息编号取回题目和后续对话，根据小林最新的答复决定是否还需要帮助。联测中曾把昨天的对话一起带进出题请求，结果学伴接着给旧题补提示。现在三种场景分别准备上下文，共用执行引擎。详见[回归用例](../../tests/services/partners/test_companion_agreements.py)和 [M1 技术设计](tdd/01-partner-harness.md)。
 
 - [PartnerRunner.process_message](../../deeptutor/services/partners/runtime.py) 核对学伴归属和会话身份。私人对话选择 `partner`，沿用 Web 和 IM 的流式输出与历史保存。普通 Partner、群聊和 Handoff 继续走 `chat`。
 - 同一 Runner 的 `run_proactive` 核对触发事件、约定和学习记录，使用主会话生成[候选结果](../../deeptutor/services/partners/proactive.py)。内部执行单独消费流事件。[学伴处理函数](../../deeptutor/services/companion/runtime.py)通过 `generate_candidate` 在约定所有者的身份下调用该入口。
+
+两条路径都经 `TurnEngine → ChatOrchestrator → PartnerCapability → PartnerLoopPipeline → Agent Loop`。公共引擎连接模型和工具。能力调用、子智能体委托继续沿用 DeepTutor 的权限和执行接口。
 
 | 组件 | 职责 |
 | --- | --- |
@@ -150,7 +132,7 @@ DeepTutor 已经能完成一轮推理和工具调用。学伴需要补上两件�
 | [PartnerExtension](../../deeptutor/capabilities/partner/loop.py) | 识别受信的学伴会话，为用户对话加载讲题和交流方式 |
 | [PartnerProactiveExtension](../../deeptutor/capabilities/partner/loop.py) | 提供学习快照和履约规则，暂存输出，在工具调用前检查有效性，按授权处理静默 |
 
-稳定的人格与规则进入系统提示。主动执行按本轮简报和学习快照出题，可以读取授权记忆。静默仅向受控的可选联系开放。提交结果时，`CompanionInbox.record_turn` 在同一事务核对执行权、输入版本和约定修订号。
+稳定的人格与规则进入系统提示。主动执行按本轮简报和学习快照出题，可以读取授权记忆。已获一次授权的原始 Turn 可以用 `set_follow_up` 提出跟进。跟进 Turn 可用 `stay_quiet` 静默结束，本次授权到此用完。提交结果时，`CompanionInbox.record_turn` 在同一事务核对执行权、输入版本和约定修订号。
 
 ```text
 构造 UnifiedContext，确认本轮身份与触发场景
@@ -162,43 +144,47 @@ DeepTutor 已经能完成一轮推理和工具调用。学伴需要补上两件�
 
 ### 5.3 Partner 外层 Loop
 
-**外层 Loop 决定事件何时执行。** 处理函数可以直接完成事件，也可以在会话中启动一次 Turn。一个 Turn 可以多次调用模型和工具，也能读入多条用户消息。
+**Scheduler 只管时间，Inbox 保存待办和处理进度，Worker 把领到的事做完。** 初期在一个进程中运行扫描和消费两个循环，共用 SQLite。Worker 等待模型返回时，扫描可以继续。两边共享的事件循环和数据库仍可能因阻塞或锁竞争而相互影响。
 
 ```mermaid
-flowchart TB
-    T[("timers · 未来的安排")] -->|到期| I[("events · 同一个收件箱")]
-    U["Web / IM"] -->|入队并记录输入版本| I
-    I --> L["claim_next<br/>取得主题执行权"]
-    L -->|原请求优先| F["前台 · 实时回复"]
-    L -->|未保留或保留过期| B["后台 · 按事件类型分发"]
-    B -->|接手用户消息| F
-    B -->|约定到期| A["学伴 · 复核后生成候选"]
-    B -.->|"M3.5 · 跟进到期"| R["回到原会话<br/>查看后续进展"]
-    R -.->|仍需帮助且获准联系| A
-    R -.->|已解决| Z["静默结束"]
-    B -->|其他类型| H["已注册的处理函数"]
-    F --> S["会话历史"]
-    A -->|通过提交检查| O["Outbox · 待投递"]
-    O --> S
+%%{init: {"flowchart": {"nodeSpacing": 18, "rankSpacing": 28, "padding": 9, "subGraphTitleMargin":{"bottom":10,"top":4}}}}%%
+flowchart LR
+    subgraph Clock["扫描循环"]
+        T[("timers")] -->|扫描| S["Scheduler<br/>run_scanner"]
+    end
+    S -->|"入队并推进日程"| I[("Inbox")]
+    U["即时输入"] --> I
+    subgraph Consume["消费循环"]
+        W["Worker<br/>execute"] --> H["处理函数<br/>按需启动 Turn"]
+        H -->|"返回决定"| K["Worker 确认<br/>_commit"]
+    end
+    I -->|"领取与续租"| W
+    K -->|"确认、延期或失败"| I
+    style Clock fill:#f2f6fa,stroke:#ced9e1,color:#23374c
+    style Consume fill:#fdf7ee,stroke:#e8d8c2,color:#54360e
+    classDef default fill:#ffffff,stroke:#8a9ba8,color:#213547
 ```
 
-| 入口 | 从接收到执行 |
-| --- | --- |
-| 即时事件 | [Scheduler.submit](../../deeptutor/services/companion/scheduler.py) 写入收件箱并唤醒本进程。Web 和 IM 通过 [submit_user → admit](../../deeptutor/services/partners/companion_runtime.py) 保留实时输出 |
-| 定时事件 | [TimerService.fire_due](../../deeptutor/services/companion/timers.py) 把本次触发写入收件箱，同时推进日程 |
-| 领取与分发 | 前后台共用 [EventQueue.claim_next](../../deeptutor/services/companion/queue.py)。后台 `Scheduler.run_forever → _dispatch → _execute` 按类型调用已注册的处理函数 |
-| 学伴接入 | [CompanionRuntime](../../deeptutor/services/companion/runtime.py) 注册 `user_message` 和 `agreement_due`。前者恢复失联的前台请求，后者检查约定、免打扰和额度，按需调用 M1，再将有效结果交给 M3 |
+八点的事件写进 Inbox 后，就算所有 Worker 都在忙，Scheduler 也能继续扫描其他安排。扫描暂时停下时，Worker 还能处理用户消息和已入队的事件。唤醒信号只让它早一点来查，丢失一次信号也不会丢掉事件。
 
-[外层循环技术设计](tdd/02-partner-runtime.md)给出了扫描周期、并发名额、租约、错过触发时的处理方式，以及接入新事件的示例。上图实线是现有路径，虚线是 M3.5 设计。
-
-### 两种定时安排，共用一套调度
-
-| 安排 | 谁选择时间 | 下一轮需要什么 |
+| 职责 | 从哪里看 | 怎样判断这一步完成 |
 | --- | --- | --- |
-| 用户约定（Schedule） | 用户说“半小时后提醒我”或“每晚八点出题” | 约定事项、计划时刻和当前学习依据。到期履行本次约定 |
-| 学伴跟进（Follow-up，M3.5 拟新增） | 学伴在已获授权的事项内提出下一次检查时间 | 来源会话、原事项和后续进展。到期再判断是否需要发消息 |
+| 时间触发 | [run_scanner → fire_due](../../deeptutor/services/companion/scheduler.py) | 事务已写入事件并推进日程。周二到点后，周一入队的事件仍有自己的编号和版本 |
+| 执行权 | [EventQueue.claim_next](../../deeptutor/services/companion/queue.py) | 同一账户、学伴、主题同时只有一个持有效租约的执行者 |
+| 处理 | [前台 submit_user](../../deeptutor/services/partners/companion_runtime.py) 和后台 `run_worker` 共用 `execute` | 前台保留输出流，后台按类型分发。处理函数保存必要的进度，交回完成、跳过、延期或失败的决定 |
+| 确认 | [Worker 的 _commit](../../deeptutor/services/companion/scheduler.py) 调用 `finish` 或 `defer` | 收件箱核对事件编号和租约，写入成功才返回对应状态。租约已转交时原执行者得到 `lost_lease` |
 
-“单次、每日、每周”描述时间规则。“履行约定、检查进展”描述到期后要做什么。两种安排都可以只触发一次。调度器只根据时间规则推进日程，学伴按事件类型恢复上下文。具体时序见 [M3.5 技术设计](tdd/03.5-runtime-convergence.md#4-学伴怎样安排下一次跟进)。
+[M2 调度参数和恢复规则](tdd/02-partner-runtime.md)列出了并发、续租和重试细节。[M3.5 验收记录](tdd/03.5-runtime-convergence.md#6-如何验收)说明如何独立暂停扫描、模拟跨天积压和检查重复执行。
+
+### 一份安排、一次事件和一项学习任务
+
+“每晚八点出题”对应一个周期 Timer，每晚产生一条 `agreement_due`。今晚的题目获准跟进一次，学伴提出半小时后回访。原题发布时，系统登记一个一次性 Timer。半小时后，它产生一条新的 `follow_up_due`。两条事件各有自己的编号，跟进事件通过来源编号找到原题，在原会话开启新的 Turn。
+
+| 要核对的问题 | 从哪份记录判断 |
+| --- | --- |
+| 还会再次触发吗？ | 查 `timers`。周期安排推进到明晚，一次性跟进到期后标为 `done` |
+| 今晚这次处理完了吗？ | 查 `events` 的处理结果。需要确认消息是否已送达时，再查 Outbox 和渠道回执 |
+| 小林做完了这道题吗？ | 查原会话的作答和学习记录。发题成功只说明题目已经交付 |
 
 ## 6. 调度、追加输入和抢占
 
@@ -208,13 +194,13 @@ flowchart TB
 
 ### 事件身份与重试
 
-即时事件按目标、类型和来源提交 ID 去重。定时事件按 `timer_id + scheduled_at_ms` 去重。下表前两类已接入，其余为后续设计。
+即时事件按目标、类型和来源提交 ID 去重。定时事件按 `timer_id + scheduled_at_ms` 去重。下表前三类已接入，其余为后续设计。
 
 | 事件 | 来源及关联方式 | 重复到达时 |
 | --- | --- | --- |
 | `user_message` | Web 提交标识或 IM 原始消息标识，绑定账号和来源会话 | 复用首次接收记录和输入顺序 |
 | `agreement_due` | 约定标识与计划执行时刻，保留约定修订信息 | 同一次到期只入队一次，重试时复核修订号和状态 |
-| `follow_up_due`（M3.5） | 一次跟进关联来源事件、Turn 和原会话 | 按来源事件去重登记。到期后重用原事件，复核来源与授权 |
+| `follow_up_due`（M3.5） | 一次跟进关联来源事件、Turn 和原会话 | 按来源事件只登记一个定时器。到期只生成一条跟进事件，重试沿用该跟进事件的编号，复核来源与授权 |
 | `TASK_COMPLETED` | 任务标识与结果版本，携带来源主题和已保存结果的引用 | 重试交付，不重复启动任务 |
 | `LEARNING_EVENT` | 可追溯的学习记录标识和变更版本 | 已观察过的同一变化不重复触发 |
 | `HEARTBEAT` | 学伴、检查类型和检查窗口 | 合并同一窗口的检查，已有等价约定时避免重复联系 |
@@ -239,7 +225,7 @@ flowchart TB
 ```mermaid
 sequenceDiagram
     participant U as 用户
-    participant S as 收件箱与调度器
+    participant S as Inbox 与 Worker
     participant T as 学伴主会话
     participant O as 会话与发件箱
     S->>T: 到期出题，记录输入版本 12
@@ -260,6 +246,19 @@ sequenceDiagram
 
 ## 7. 会话、身份与记忆
 
+### 收件箱事件和会话事件
+
+小林连发三条消息“给我出一道题”“线性代数的”“难一点”。如果三条消息都被同一轮读到，学伴可以只回答一次。收件箱保留三条输入，执行记录则按这一轮里的模型请求、工具调用和返回结果展开。
+
+| 记录 | 回答的问题 | 进程重启后怎么用 |
+| --- | --- | --- |
+| Inbox Event | 哪些事情还等着处理？ | Worker 读取事件、租约和已保存的结果，接手未完成的工作 |
+| Session Event | 这轮执行已经做到哪一步？ | 公共 Chat 能回放已保存的事件。私人学伴目前在生成结束后保存结果和历史，执行中的工具轨迹只在内存里 |
+
+[Scaling Managed Agents](https://www.anthropic.com/research/managed-agents) 把执行日志保存在 Harness 之外。[DeepTutor 的中断实验](tdd/03.5-runtime-convergence.md#会话执行到哪一步可以恢复)显示，进程重启后，即使公共 Chat 能回放工具结果，原来的 Turn 仍会以 `worker_lost` 结束。私人学伴已保存答案时只需补写历史或投递。若刚调用完只读工具，接手者会从原始输入重跑。可能发生写入且结果不明时，系统保留 `effects_unknown` 等待核对。
+
+### 频道和渠道
+
 **频道决定接着聊哪件事，渠道决定在哪里收发消息。** 小林从 Web 换到飞书，仍然在回答同一道题。等她将来为毕业设计单开一个频道，论文讨论和线代练习就各有一段历史。两个频道里的学伴仍是同一位，像“讲解时多举例”这样的稳定偏好可以共享。
 
 当前先用一个主会话承接私人学伴的对话和约定。下图展示未来增加主题频道和后台任务后，各项记录的归属。
@@ -272,7 +271,7 @@ flowchart LR
     Topic --> S
     S -->|连续对话| R["多次 Turn"]
     Topic -->|可登记| A["周期约定 · 一个 Timer"]
-    A -->|每次到期| E["事件"]
+    A -->|每次到期| E["Inbox Event"]
     E -->|触发或追加到| R
     R -->|可启动| T["后台任务"]
     T -->|完成后回到来源主题| E
@@ -289,7 +288,8 @@ flowchart LR
 | 通信渠道 Channel | Web、微信、飞书等收发入口。回复地址与主题分别解析。 |
 | Session | 保存一段连续对话。多个渠道可以访问同一逻辑会话。 |
 | Timer | 一项未来的触发安排，保存目标、时间规则和到期时要提交的事件。一个定时器可以触发多次。 |
-| Event | 一次可去重的输入，例如一条用户消息、某次到期或一份任务结果。追加消息可以被已有 Turn 消费。 |
+| Inbox Event | 一次可去重的输入，例如一条用户消息、某次到期或一份任务结果。追加消息可以被已有 Turn 消费。 |
+| Session Event | 会话内的一条执行记录，例如一次工具调用的结果。按执行顺序追加。 |
 | Turn | 一次执行，可包括多轮模型请求和工具调用。沿用 DeepTutor 的 Turn 术语。 |
 | Agreement | 用户授权的未来安排，拥有时间规则、内容、来源和目标主题。一个周期约定可多次到期。 |
 | Task | 一项持续追踪的委托，可以跨 Turn。执行方式、是否在后台、何时触发分别决定。 |
@@ -316,24 +316,28 @@ flowchart LR
 sequenceDiagram
     participant U as 用户
     participant P as 学伴
-    participant A as 约定服务
-    participant T as 定时器服务
-    participant I as 收件箱
-    participant S as 调度器
-    participant D as 会话与渠道
+    participant S as Scheduler
+    participant T as timers
+    participant I as Inbox
+    participant W as Worker
+    participant D as 会话与 Outbox
     U->>P: 每晚八点按错题出一道线代题
-    P->>A: 创建约定
-    A->>T: 校验去重后登记定时器
-    A-->>P: 返回编号和下次触发时间
+    P->>T: 约定服务校验去重，登记定时器
+    T-->>P: 返回编号和下次触发时间
     P-->>U: 确认安排，结束本轮
-    S->>T: 扫描到期定时器
-    T->>I: 写入本次事件，同一事务推进日程
-    S->>I: 领取事件
-    I-->>S: agreement_due
-    S->>P: 调用已注册的处理函数
-    P->>P: 复核约定和额度，开启新一轮出题
-    P->>D: 保存有效结果，按消息标识投递
-    D-->>U: 可回复的一道题
+    S->>T: 扫描已到期的安排
+    rect rgb(240, 246, 252)
+        Note over S,I: 同一数据库事务
+        S->>I: 写入今晚的 agreement_due
+        S->>T: 推进到明晚八点
+    end
+    W->>I: 领取事件
+    I-->>W: 事件和租约
+    W->>P: 处理函数复核约定，开启出题 Turn
+    P-->>W: 返回候选题目
+    W->>D: 检查并保存，按消息标识写入主会话
+    W->>I: 持有效租约确认本次完成
+    D-->>U: 题目可回看，按需通知 IM
 ```
 
 - [AgreementService.create](../../deeptutor/services/companion/agreements.py) 可能返回 `created`、`exists` 或 `rejected`。[约定工具](../../deeptutor/capabilities/partner/agreements.py) 确认记录生效且有下次执行时间后，用回执结束创建约定的 Turn。重复提交已暂停的约定时，保留暂停状态，继续对话。
@@ -362,26 +366,26 @@ sequenceDiagram
 
 ```mermaid
 stateDiagram-v2
-    state "就绪" as Ready
-    state "执行中" as Executing
-    state "结果已保存" as Saved
-    state "会话可见" as Visible
-    state "待核对或重试" as Retry
-    state "已结束" as Closed
-    state "失败" as Failed
-    [*] --> Ready
-    Ready --> Executing: 取得频道执行权
-    Executing --> Ready: 延迟或等待新输入处理后重评
-    Executing --> Closed: 处理完成、静默或跳过
-    Executing --> Failed: 不可恢复或达到重试上限
-    Executing --> Saved: 有效回复已持久化
-    Saved --> Visible: 按消息标识写入会话
-    Visible --> Closed: 仅需 Web 或外部投递成功
-    Visible --> Retry: 外部投递未确认
-    Retry --> Visible: 对账后只处理未完成渠道
-    Retry --> Failed: 确认无法送达
-    Closed --> [*]
-    Failed --> [*]
+    direction LR
+    state "本次事件" as Event {
+        direction TB
+        [*] --> 就绪
+        就绪 --> 执行中: 取得执行权
+        执行中 --> 就绪: 延期或等待重评
+        执行中 --> 已结束: 完成、静默或跳过
+        执行中 --> 失败: 不可恢复
+        执行中 --> 已保存: 候选与待投递记录落库
+        已保存 --> 已结束: Web 可见后确认
+    }
+    state "按需发送的 IM 通知" as Notice {
+        direction TB
+        [*] --> 待发送
+        待发送 --> 渠道已确认: 收到回执
+        待发送 --> 待发送: 明确失败且可重试
+        待发送 --> 结果待核对: 超时或缺少回执
+        待发送 --> 停止发送: 取消或不可重试
+    }
+    Event --> Notice: 已发布且需要通知
 ```
 
 [EventQueue](../../deeptutor/services/companion/queue.py) 记录收件和执行。M3 使用 [Outbox](../../deeptutor/services/partners/companion_delivery.py) 分别保存 Web 可见时间、已读时间、外部通知状态和渠道回执。
@@ -398,7 +402,7 @@ stateDiagram-v2
 | 一张定时器表，多种事件 | 时间规则和到期扫描可复用，处理函数解释载荷 | 新事件在重启后触发，失败只重试这次，旧约定沿用原编号 |
 | 专属 Harness 复用公共循环 | 推理、工具协议、预算和错误处理已由公共层维护 | 同样的输入分别走普通 Chat、功能型 Partner 和私人学伴，检查身份、工具和结果来源 |
 | 用户输入入队时递增版本 | 只看最后一条可见消息会漏掉执行中的用户改口 | 在生成中、提交前、提交后分别插入同主题与其他主题消息 |
-| 全局调度，主题内串行 | 保持同一对话顺序，同时避免耗时工作阻塞其他主题 | 两频道并发、单频道追加、共享上限竞争、重启后旧执行者迟到 |
+| Inbox 统一控制并发，主题内串行 | 保持同一对话顺序，同时避免耗时工作阻塞其他主题 | 两频道并发、单频道追加、共享上限竞争、重启后旧执行者迟到 |
 | 结果和投递分开 | 重新生成会改变题目且可能重复行动 | 在结果落库、会话写入、渠道接收三个位置分别模拟中断 |
 
 每次迭代都可以回到开头的例子。把“出一道线代题”换成新的委托，看看哪里需要改动。如果只是学习材料或行动方式变了，就在学伴侧验证。如果缺少一种通用能力，先用独立场景验证它，再接回学伴。
@@ -421,7 +425,7 @@ stateDiagram-v2
 
 [服务启动](../../deeptutor/services/companion/module_service.py) → [CompanionScheduler.run_forever](../../deeptutor/services/companion/runtime.py) → `tick` → [AgreementService.fire_due](../../deeptutor/services/companion/agreements.py) → `drain` → [EventQueue.claim_next](../../deeptutor/services/companion/queue.py) → `_process → gate → Brain.run_turn → record_turn → Delivery.deliver`。
 
-当时已支持约定、持久事件、暂停、免打扰、频率检查和投递重试。默认 [TemplateBrain](../../deeptutor/services/companion/providers.py) 只生成模板文字。基线缺少适配器尝试加载的 `deeptutor.services.partners.companion_delivery`，相关[集成测试](../../tests/services/companion/test_with_module_c.py)当时跳过。M3 已实现该模块。
+当时已支持约定、持久事件、暂停、免打扰、频率检查和投递重试。当时默认的 `TemplateBrain` 只生成模板文字，M3.5 已将它移除。基线缺少适配器尝试加载的 `deeptutor.services.partners.companion_delivery`，相关[集成测试](../../tests/services/companion/test_with_module_c.py)当时跳过。M3 已实现该模块。
 
 ### 基线与后续改动
 

@@ -9,10 +9,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Literal, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
 from deeptutor.services.companion.schedule import Schedule as AgreementSchedule
 from deeptutor.services.companion.schedule import ScheduleKind
+
+if TYPE_CHECKING:
+    from deeptutor.services.companion.queue import QueuedEvent
 
 # Same value as ``companion_delivery.COMPANION_SESSION_KEY`` (module C).
 COMPANION_SESSION_KEY = "companion:main"
@@ -20,8 +23,8 @@ COMPANION_SESSION_KEY = "companion:main"
 # ``CronOwner.kind`` of legacy cron jobs that are routed to B's scheduler.
 COMPANION_CRON_OWNER_KIND = "companion"
 
-TriggerType = Literal["agreement_due", "custom"]
-TRIGGER_TYPES: tuple[str, ...] = ("agreement_due", "custom")
+TriggerType = Literal["agreement_due", "follow_up_due", "custom"]
+TRIGGER_TYPES: tuple[str, ...] = ("agreement_due", "follow_up_due", "custom")
 
 # Where an event came from. Orthogonal to ``TriggerType``.
 EventKind = Literal["timer", "event", "user_message"]
@@ -75,13 +78,24 @@ class Trigger:
     is_late: bool = False  # catch-up after a restart; A may say "晚了一点"
 
 
-@dataclass(frozen=True)
-class TurnResult:
-    """What A hands back. ``content is None`` means silent — a normal result."""
+@dataclass(frozen=True, slots=True)
+class FollowUp:
+    """本轮提出的检查时间和目的，原消息可见时才登记定时器。"""
 
-    content: str | None
+    after_minutes: int
+    reason: str
+    source_turn_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class PartnerCandidate:
+    """一次主动 Turn 交回的候选结果。执行失败通过异常传递。"""
+
+    outcome: Literal["reply", "silent", "superseded"]
+    content: str | None = None
+    cost_summary: dict[str, Any] | None = None
     learning_events: list[dict[str, Any]] = field(default_factory=list)
-    superseded: bool = False
+    follow_up: FollowUp | None = None
 
 
 @dataclass(frozen=True)
@@ -206,18 +220,6 @@ class CompanionSettings:
 
 
 @runtime_checkable
-class CompanionBrain(Protocol):
-    """Module A."""
-
-    async def run_turn(self, companion_id: str, trigger: Trigger) -> TurnResult:
-        """Run one proactive turn and return its text.
-
-        Raises on failure (B records ``failed`` and retries). Must not call C.
-        """
-        ...
-
-
-@runtime_checkable
 class CompanionDelivery(Protocol):
     """Module C."""
 
@@ -230,6 +232,7 @@ class CompanionDelivery(Protocol):
         user_id: str,
         trigger_type: str,
         timezone_name: str | None = None,
+        event: QueuedEvent | None = None,
     ) -> DeliveryResult:
         """Land the message in the companion conversation and push it to the
         primary channel. Never raises; idempotent per ``message_id``."""
@@ -260,7 +263,6 @@ __all__ = [
     "AgreementSource",
     "AgreementSpec",
     "AgreementStatus",
-    "CompanionBrain",
     "CompanionDelivery",
     "CompanionSettings",
     "CreateAgreementResult",
@@ -270,10 +272,10 @@ __all__ = [
     "GateDecision",
     "LearningSnapshot",
     "LearningSnapshotProvider",
+    "PartnerCandidate",
     "ScheduleKind",
     "Trigger",
     "TriggerType",
-    "TurnResult",
     "agreement_event_id",
     "delivery_message_id",
 ]

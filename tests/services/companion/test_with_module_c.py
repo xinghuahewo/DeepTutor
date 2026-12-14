@@ -12,7 +12,7 @@ from deeptutor.services.companion.contracts import (
     AgreementSpec,
     delivery_message_id,
 )
-from deeptutor.services.companion.mocks import MockBrain
+from deeptutor.services.companion.mocks import MockCandidate
 from deeptutor.services.companion.providers import PartnerDeliveryAdapter
 from tests.services.partners.conftest import partners_root as partners_root
 from tests.services.partners.test_companion_turns import model as model
@@ -31,19 +31,14 @@ def companion(owner, monkeypatch):
     identity.config.disturbance_cap = 2
     manager.save_config(identity.partner_id, identity.config, auto_start=False)
     clock = Clock(local_ms(2026, 12, 7, 10))
-    brain = MockBrain()
-    scheduler = module_service.create_scheduler(now_ms=clock)
-
-    async def generate(trigger, current):
-        return await brain.run_turn(trigger.companion_id, trigger)
-
-    monkeypatch.setattr(scheduler, "_candidate", generate)
+    candidate = MockCandidate()
+    scheduler = module_service.create_scheduler(now_ms=clock, candidate=candidate)
     monkeypatch.setattr(module_service, "_scheduler", scheduler)
     return SimpleNamespace(
         manager=manager,
         scheduler=scheduler,
         clock=clock,
-        brain=brain,
+        candidate=candidate,
         pid=identity.partner_id,
         owner=owner,
     )
@@ -161,7 +156,7 @@ async def test_retry_only_confirmed_failure_and_preserve_web_after_restart(
     else:
         assert calls == [calls[0], calls[0]]
         assert receipt["im_status"] == "delivered" and receipt["im_receipt"] == "om_final"
-    assert len(companion.brain.calls) == 1
+    assert len(companion.candidate.calls) == 1
     assert len(companion.manager.get_history(pid, session_key="companion:main")) == 1
     assert get_companion_delivery_service().get_unread_state(pid)["unread_count"] == 1
 
@@ -262,7 +257,7 @@ async def test_before_retry_recheck_consent_and_quiet_time(companion, monkeypatc
     companion.clock.advance(minutes=60)
     await scheduler.tick()
     assert len(calls) == (2 if change == "quiet" else 1)
-    assert len(companion.brain.calls) == 1
+    assert len(companion.candidate.calls) == 1
 
 
 @pytest.mark.asyncio
@@ -279,5 +274,5 @@ async def test_crash_after_web_append_recovers_only_one_im_delivery(companion, m
     companion.clock.advance(minutes=5)
     restarted = module_service.create_scheduler(now_ms=companion.clock)
     await asyncio.gather(restarted.tick(), scheduler.tick())
-    assert len(calls) == len(companion.brain.calls) == 1
+    assert len(calls) == len(companion.candidate.calls) == 1
     assert len(companion.manager.get_history(companion.pid, session_key="companion:main")) == 1

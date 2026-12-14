@@ -23,7 +23,7 @@
 1. 用户在普通 Chat 或私人学伴说出这项安排。[AgreementExtension](../../../deeptutor/capabilities/partner/agreements.py) 为普通对话或本人学伴挂载 `companion_agreement`，由服务端传入账户、来源会话和本轮上下文。已经进入旧定时任务的请求、群聊和主动出题过程沿用各自的工具范围。
 2. [manage_agreement](../../../deeptutor/services/companion/management.py) 解析任务和本地时间，核对本人学伴。页面和工具共用这个入口。[AgreementService.create](../../../deeptutor/services/companion/agreements.py) 在同一事务中检查来源标识和已有安排，登记 `agreement_due` 定时器或返回已有约定。一次性任务按绝对时刻比较，周期任务按当地时间、时区和星期比较。回执包含约定编号、内容、来源、频率、时区、状态和下次时间。修改或暂停会改变版本。
 3. [AgreementTool.execute](../../../deeptutor/capabilities/partner/agreements.py) 收到 `created` 或 `exists`，并确认约定状态为 `active` 且有下次执行时间后，返回 `ToolResult(terminate_turn=True)`。公共循环直接展示事项、频率、下次时间和时区，以此结束当前 Turn。完整回执保留在 `metadata.agreement` 中。参数不全、旧任务冲突、重复提交已暂停的约定时都可继续对话。
-4. 到点后，[TimerService.fire_due](../../../deeptutor/services/companion/timers.py) 在同一事务里把事件写入收件箱并推进日程。[Scheduler._dispatch](../../../deeptutor/services/companion/scheduler.py) 通过 `EventQueue.claim_next` 领取事件，按类型调用 [CompanionRuntime._run_agreement](../../../deeptutor/services/companion/runtime.py)。学伴检查版本、主动消息开关、免打扰和当地当日额度，通过后由 [generate_candidate](../../../deeptutor/services/partners/companion_runtime.py) 调用 [PartnerRunner.run_proactive](../../../deeptutor/services/partners/runtime.py)，在新的 Partner Turn 中根据约定和[学习快照](../../../deeptutor/services/companion/snapshot.py) 出题。生成后再次检查执行条件。
+4. 到点后，[TimerService.fire_due](../../../deeptutor/services/companion/timers.py) 在同一事务里把事件写入收件箱并推进日程。[Worker](../../../deeptutor/services/companion/scheduler.py) 通过 `claim_next` 领取事件，由 `execute` 调用 [CompanionRuntime._run_proactive](../../../deeptutor/services/companion/runtime.py)。学伴检查版本、主动消息开关、免打扰和当地当日额度，通过后由 [generate_candidate](../../../deeptutor/services/partners/companion_runtime.py) 调用 [PartnerRunner.run_proactive](../../../deeptutor/services/partners/runtime.py)，在新的 Turn 中根据约定和[学习快照](../../../deeptutor/services/companion/snapshot.py) 出题。生成后再次检查执行条件。
 5. [CompanionInbox.record_turn](../../../deeptutor/services/companion/companion_inbox.py) 在保存候选内容的事务里写入一条 Outbox 记录。[CompanionDeliveryService.publish](../../../deeptutor/services/partners/companion_delivery.py) 再次核对执行权和额度，用稳定的消息标识调用 [project_turn](../../../deeptutor/services/partners/sessions.py)，将题目写入本人的 `companion:main`。保存可见时间后，未读数和当日额度各增加一次。
 6. 用户在网页选择已绑定的飞书私聊后，投递记录保存收件人和本次绑定时间。[FeishuChannel.send_companion](../../../deeptutor/partners/channels/feishu.py) 使用从消息标识派生的请求 UUID。私聊回复由 `PartnerRunner._identify` 复核发送者和绑定关系，进入同一条主会话。用户可以在 Web 回看题目、作答和后续讲解。
 
@@ -54,6 +54,7 @@
 ## 恢复和重试
 
 - Web 投影通过文件锁和消息标识去重。进程在写入 JSONL 后退出，下次投影可补齐缺失的记录。当 Web 已经确认可见，恢复只补记事件完成状态并推进渠道通知。
+- 原题获准跟进一次时，[发布服务](../../../deeptutor/services/partners/companion_delivery.py) 把首次可见时间写入消息元数据，在登记 Web 回执的事务内插入跟进 Timer。重启补记沿用首次可见时间。通知重试会复核来源、授权和最新输入。见 [M3.5 验证记录](03.5-runtime-convergence.md#一次授权跟进的验证记录)。
 - 每次发送前复核绑定、用户权限、暂停状态、约定版本和安静时段。解绑后再次绑定同一账号，旧待发消息仍属于此前那次绑定。
 - 飞书明确拒绝或当前没有可用通道时，分别等待 1 分钟、5 分钟重试。第三次仍失败则记为 `failed`。通知重试复用原文和请求 UUID。
 - 飞书返回消息编号才记为 `delivered`。超时、缺少回执或进程在发送中退出时保留 `unknown`，等待核对。Web 记录、未读数和每日额度保持不变。

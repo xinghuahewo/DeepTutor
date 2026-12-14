@@ -52,6 +52,7 @@ from deeptutor.services.partners.proactive import (
     PartnerCandidate,
     collect_candidate,
     verified_brief,
+    verified_follow_up,
 )
 from deeptutor.services.partners.scope import partner_scope
 from deeptutor.services.partners.sessions import PartnerSessionStore, conversation_scope
@@ -562,6 +563,7 @@ class PartnerRunner:
     ) -> PartnerCandidate:
         """在已认证账户下计算一次候选结果，不进入消息入站和投递流程。"""
         from deeptutor.runtime.turn_engine import get_turn_engine
+        from deeptutor.services.companion.module_service import get_scheduler
         from deeptutor.services.companion.snapshot import get_learning_snapshot
         from deeptutor.services.model_selection.runtime import (
             activate_llm_selection,
@@ -572,20 +574,25 @@ class PartnerRunner:
         if trigger.user_id != actor.id or trigger.companion_id != self.partner_id:
             raise PermissionError("The trigger belongs to another companion.")
         scope = self._verified_scope(actor, COMPANION_SESSION_KEY)
-        brief = verified_brief(trigger, self._language())
+        store = session_store_for(self.partner_id, actor)
+        if trigger.trigger_type == "follow_up_due":
+            brief, message_id = verified_follow_up(trigger, self._language())
+            history = store.conversation_history(scope.session_key, from_message_id=message_id)
+            if not history:
+                return PartnerCandidate("silent")
+        else:
+            brief = verified_brief(trigger, self._language())
+            history = [] if trigger.agreement_id else store.conversation_history(scope.session_key)
         if snapshot is not None and snapshot.user_id != actor.id:
             raise PermissionError("The learning record belongs to another account.")
         if not is_current():
             return PartnerCandidate("superseded")
-        store = session_store_for(self.partner_id, actor)
         with partner_content_context(self.partner_id, self.config):
             check = ProactiveCheck(trigger, snapshot or get_learning_snapshot(actor.id), is_current)
+            check.can_follow_up = get_scheduler().follow_ups.allowed(trigger)
             options = PartnerTurnOptions(
                 companion=replace(scope, proactive=check),
-                # 到期时使用约定和当前学习快照。用户回复时再加载主会话历史。
-                conversation_history=[]
-                if trigger.agreement_id
-                else store.conversation_history(scope.session_key),
+                conversation_history=history,
                 persist=False,
                 capture_events=False,
                 allow_commands=False,
@@ -599,10 +606,14 @@ class PartnerRunner:
                 actor=actor,
             )
             context = self._build_context(message, store=store, options=options)
+            check.turn_id = context.metadata["turn_id"]
             with self._turn_context(actor, store):
                 _, token = activate_llm_selection(self.config.llm_selection or None)
                 try:
-                    return await collect_candidate(get_turn_engine().execute(context))
+                    result = await collect_candidate(get_turn_engine().execute(context))
+                    if result.outcome == "reply" and check.follow_up:
+                        return replace(result, follow_up=check.follow_up)
+                    return result
                 finally:
                     reset_llm_selection(token)
 

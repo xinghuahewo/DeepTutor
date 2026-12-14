@@ -25,10 +25,10 @@ def create_scheduler(**options) -> CompanionRuntime:
     default_delivery = "delivery" not in options
     if default_delivery:
         options["delivery"] = lambda: providers.get_delivery(scheduler=scheduler)
+    options.setdefault("candidate", generate_candidate)
     scheduler = CompanionRuntime(
         CompanionStore(companion_db_path()),
         PartnerCompanionDirectory(),
-        candidate=generate_candidate,
         recover_user=recover_user,
         **options,
     )

@@ -2,7 +2,7 @@
 
 [学伴文档](../README.md) · [产品需求](../PRD.md) · [总体架构](../ARCHITECTURE.md) · [开发路线图](../ROADMAP.md)
 
-**状态**　M1 已实现并在隔离账户验证。第 7 节给出脚本化测试入口、真实模型样例和本阶段的验证范围。[M3.5](03.5-runtime-convergence.md) 将在此基础上统一候选生成接口，验证授权跟进。
+**状态**　M1 已实现并在隔离账户验证。第 7 节给出脚本化测试入口、真实模型样例和本阶段的验证范围。[M3.5](03.5-runtime-convergence.md) 已统一候选生成接口，在主会话验证了一次授权跟进。
 
 ## 1. 交付目标与边界
 
@@ -42,7 +42,7 @@ IM 绑定确认的是发信人。Runner 还会核对接收消息的会话类型�
 | 普通 Chat、功能型 Partner、Web 群聊、Handoff | 沿用原路由和权限。Handoff 显式传入 `handoff=True`，转交后的内层执行仍走 `chat` |
 | 非本人、未绑定的私有请求、发往私人学伴的 IM 群消息、伪造的触发字段 | 在读取记忆和调用模型前拒绝，不能回退到拥有更宽权限的身份 |
 
-[partners.json](../../../deeptutor/modules/manifests/partners.json) 声明内部能力 `partner`、扩展 `partner_core` 和 `partner_proactive`、工具 `stay_quiet` 以及模块打包路径。[内置能力目录](../../../deeptutor/runtime/bootstrap/builtin_capabilities.py) 保留服务端分派入口。[能力注册表](../../../deeptutor/runtime/registry/capability_registry.py) 在公开模式列表中过滤内部能力。直接指定能力名还须通过 [require_scope](../../../deeptutor/capabilities/partner/scope.py) 的身份、会话、工作区与事件可见性校验。
+[partners.json](../../../deeptutor/modules/manifests/partners.json) 声明内部能力 `partner`、扩展 `partner_core` 和 `partner_proactive`、工具 `stay_quiet`、`set_follow_up` 以及模块打包路径。[内置能力目录](../../../deeptutor/runtime/bootstrap/builtin_capabilities.py) 保留服务端分派入口。[能力注册表](../../../deeptutor/runtime/registry/capability_registry.py) 在公开模式列表中过滤内部能力。直接指定能力名还须通过 [require_scope](../../../deeptutor/capabilities/partner/scope.py) 的身份、会话、工作区与事件可见性校验。
 
 ## 4. 组件和输入契约
 
@@ -71,15 +71,15 @@ IM 绑定确认的是发信人。Runner 还会核对接收消息的会话类型�
 
 ### 4.3 主动出题的调用方式
 
-服务端在已认证的用户作用域内调用以下入口。M1 测试使用隔离账户创建真实约定，按下一次计划时间构造触发器。
+服务端在已认证的用户作用域内调用以下入口。隔离测试先创建约定，推进时钟让 `fire_due` 入队，再用 `claim_next` 领取这一条事件。
 
 ```python
 candidate = await runner.run_proactive(trigger, is_current=is_current, snapshot=snapshot)
 ```
 
-- [verified_brief](../../../deeptutor/services/partners/proactive.py) 根据账户查询约定，核对学伴、状态、触发类型、内容、计划时刻和事件标识。一次性约定入队后状态已变为 `done`，所以同时接受刚触发的时刻和下一次计划时刻。缺省快照由 [get_learning_snapshot](../../../deeptutor/services/companion/snapshot.py) 读取。
+- [verified_brief](../../../deeptutor/services/partners/proactive.py) 按账户查当前约定。[CompanionInbox.matches_agreement](../../../deeptutor/services/companion/companion_inbox.py) 查这次领取的事件，核对目标、类型、约定版本、计划时刻、正文和迟到标识。一次性约定入队后可以是 `done`，周期约定的下一次计划时间不能单独授权生成。缺省快照由 [get_learning_snapshot](../../../deeptutor/services/companion/snapshot.py) 读取。
 - 约定到期时，简报提供用户约定的事项和当地时间，`runtime_snapshot` 提供最新学习快照。学伴结合这些信息决定如何执行，例如从“把非零行数当成秩”这一错因出发，给出行向量相关的矩阵。用户接着作答时再加载 `companion:main` 的可见前文。
-- 用户提问沿用 [compose_enabled_tools](../../../deeptutor/agents/_shared/tool_composition.py) 的工具开关、权限及 Partner 记忆工具。主动执行使用单独的工具注册表，只挂载 `partner_read`。无约定标识的内部 `custom` 检查额外挂载 [stay_quiet](../../../deeptutor/capabilities/partner/tools.py)，用来验证可选联系。该入口只供服务端调用。
+- 用户提问沿用 [compose_enabled_tools](../../../deeptutor/agents/_shared/tool_composition.py) 的工具开关、权限及 Partner 记忆工具。主动执行的工具注册表默认开放 `partner_read`。获准跟进的原始约定额外开放 [set_follow_up](../../../deeptutor/capabilities/partner/tools.py)。`follow_up_due` 和服务端可选的 `custom` 检查额外开放 `stay_quiet`。跟进 Turn 不能再安排下一轮。
 - 人格、讲题方式和主动简报由[中文提示词](../../../deeptutor/capabilities/partner/prompts/zh/personal_agent.yaml)与[英文提示词](../../../deeptutor/capabilities/partner/prompts/en/personal_agent.yaml)共同维护。Chat 提供通用协议。
 
 ## 5. 执行与返回协议
@@ -95,7 +95,7 @@ candidate = await runner.run_proactive(trigger, is_current=is_current, snapshot=
 
 Pipeline 使用 `event_source="partner"` 和 `emit_result=False`，由能力统一调用一次 [emit_capability_result](../../../deeptutor/agents/_shared/capability_result.py)。[StreamBus.result](../../../deeptutor/runtime/stream_bus.py) 把结果写入 RESULT 的 `event.metadata`。其中 `partner_outcome` 表示业务结果，`response` 与 `completed` 沿用公共协议。
 
-| 业务结果 | 公共事件 | Runner 或调度器的责任 |
+| 业务结果 | 公共事件 | Runner 与外层运行时的责任 |
 | --- | --- | --- |
 | `reply` | RESULT，`completed=true`，有正文 | 用户对话沿原渠道回传。主动执行只返回候选内容，M2 再复核 |
 | `silent` | RESULT，`completed=true`，空文本，具有显式静默决定 | 不回填草稿、工具提示、思考信息或兜底文字，不调用备用模型 |
@@ -104,13 +104,15 @@ Pipeline 使用 `event_source="partner"` 和 `emit_result=False`，由能力统�
 
 [collect_candidate](../../../deeptutor/services/partners/proactive.py) 消费到 DONE 后返回 `PartnerCandidate`，保留可用的 `cost_summary`。失败抛出 `CandidateError`，传递引擎给出的原因、错误码与重试建议，取消则直接传播。
 
-当前 [create_scheduler](../../../deeptutor/services/companion/module_service.py) 已注入 [generate_candidate](../../../deeptutor/services/partners/companion_runtime.py)，将候选转换为 `TurnResult`，保留正文和失效标记。未注入候选函数时，[CompanionRuntime](../../../deeptutor/services/companion/runtime.py) 仍有旧 Brain 分支。受控 `custom` 检查验证了静默能力，定时回到来源会话的路径见 [M3.5 设计](03.5-runtime-convergence.md#4-学伴怎样安排下一次跟进)。
+[create_scheduler](../../../deeptutor/services/companion/module_service.py) 注入 [generate_candidate](../../../deeptutor/services/partners/companion_runtime.py)，将同一份 [PartnerCandidate](../../../deeptutor/services/companion/contracts.py) 交给学伴运行时。生成结果、正文、用量和可选的跟进建议一并保留。受控 `custom` 检查验证了静默能力，定时回到来源会话的路径见 [M3.5 设计](03.5-runtime-convergence.md#4-学伴怎样安排下一次跟进)。
 
 ### 5.3 可见性与历史
 
 关闭历史保存后，普通消息入口依然会回显用户输入、转发工具提示、通知活动订阅者。主动执行直接组装内部上下文，绕开 IM 入站、用户回调、原有备用模型重试和会话写入。模型文字由扩展暂存。
 
 [TurnRuntimeContext.private_events](../../../deeptutor/core/context.py) 是服务端的本轮标志。[ChatOrchestrator](../../../deeptutor/runtime/orchestrator.py) 据此保留本次调用的本地事件流，跳过公共流注册和完成事件广播。Web、IM、历史与未读状态等到外层确认交付后才更新。
+
+**恢复边界**　[PartnerRunner._execute_turn](../../../deeptutor/services/partners/runtime.py) 直接调用 `TurnEngine.execute`，按需把流事件收集到内存中的 `turn_events`。若进程在只读工具刚返回时退出，接手者从原始输入开始。写操作结果不明时保留 `effects_unknown`。结果已经保存时可以补写会话历史。见 [M3.5 中断实验](03.5-runtime-convergence.md#会话执行到哪一步可以恢复)。
 
 ## 6. 源码索引
 

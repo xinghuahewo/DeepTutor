@@ -126,6 +126,87 @@ def timed(monkeypatch, owner, runner):
     return clock, scheduler, agreement, delivery
 
 
+@pytest.fixture
+def backlog(timed):
+    from deeptutor.services.companion.contracts import agreement_event_id
+
+    clock, scheduler, agreement, _ = timed
+    clock.advance(hours=48, minutes=1)  # 周一 20:00
+    monday = agreement_event_id(agreement.agreement_id, clock())
+    assert scheduler.timers.fire_due() == 1
+    clock.advance(hours=24)
+    tuesday = agreement_event_id(agreement.agreement_id, clock())
+    assert scheduler.timers.fire_due() == 1
+    return monday, tuesday
+
+
+@pytest.mark.asyncio
+async def test_daily_backlog_survives_schedule_advance_and_restart(
+    timed, backlog, monkeypatch, model
+):
+    from deeptutor.services.companion import module_service
+    from deeptutor.services.companion.contracts import delivery_message_id
+
+    clock, _, agreement, delivery = timed
+    monday, tuesday = backlog
+    recovered = module_service.create_scheduler(now_ms=clock, delivery=lambda: delivery)
+    monkeypatch.setattr(module_service, "_scheduler", recovered)
+    client = model(
+        [{"content": "周一的题", "finish_reason": "stop"}],
+        [{"content": "周二的题", "finish_reason": "stop"}],
+    )
+    outcomes = await recovered.tick()
+    assert [(item.event_id, item.status) for item in outcomes] == [
+        (monday, "delivered"),
+        (tuesday, "delivered"),
+    ]
+    assert [delivery.delivered[delivery_message_id(key)]["content"] for key in backlog] == [
+        "周一的题",
+        "周二的题",
+    ]
+    current = recovered.agreements.get(agreement.user_id, agreement.agreement_id)
+    assert current.next_run_at_ms == clock() + 24 * 60 * 60 * 1000
+    assert await recovered.tick() == []
+    assert client.call_count == delivery.calls == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["pause", "cancel", "reschedule", "pause_and_resume"])
+@pytest.mark.parametrize("during_generation", [False, True])
+async def test_changed_agreement_invalidates_backlog(
+    timed, backlog, model, change, during_generation
+):
+    from dataclasses import replace
+
+    _, scheduler, agreement, delivery = timed
+    client = model([{"content": "旧版本的题", "finish_reason": "stop"}])
+    if during_generation:
+        started, resume = pause_first_request(client)
+        running = asyncio.create_task(scheduler.tick())
+        await asyncio.wait_for(started.wait(), 5)
+
+    agreements = scheduler.agreements
+    key = agreement.user_id, agreement.agreement_id
+    if change == "cancel":
+        assert agreements.delete(*key)
+    elif change == "reschedule":
+        schedule = replace(agreement.spec.schedule, local_time="21:00")
+        agreements.update(*key, replace(agreement.spec, schedule=schedule))
+    else:
+        agreements.pause(*key)
+        if change == "pause_and_resume":
+            agreements.resume(*key)
+
+    if during_generation:
+        resume.set()
+        await asyncio.wait_for(running, 5)
+    else:
+        await scheduler.tick()
+    assert [scheduler.queue.get(key)["status"] for key in backlog] == ["skipped", "skipped"]
+    assert client.call_count == int(during_generation)
+    assert not delivery.calls
+
+
 def skip_rounds(agreement, scheduled_at="2026-12-12T20:00:00+00:00"):
     return (
         tool_round("companion_agreement", '{"action":"list"}'),
@@ -626,6 +707,44 @@ async def test_duplicate_request_recovers_an_expired_turn_without_leader(
     )
     assert not scheduler.queue.finish(original, "failed")
     assert client.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_lost_worker_after_read_restarts_from_the_user_message(
+    timed, owner, runner, model, monkeypatch
+):
+    from deeptutor.services.companion import module_service
+
+    clock, scheduler, agreement, delivery = timed
+    scheduler.agreements.pause(owner.id, agreement.agreement_id)
+    recovered = module_service.create_scheduler(now_ms=clock, delivery=lambda: delivery)
+    first = model(tool_round("partner_read"))
+
+    create = first.chat.completions.create
+
+    async def interrupt(**kwargs):
+        if any(m["role"] == "tool" for m in kwargs["messages"]):
+            clock.advance(minutes=2)
+            assert recovered.queue.requeue_running() == 1
+            raise asyncio.CancelledError
+        return await create(**kwargs)
+
+    first.chat.completions.create = interrupt
+    prompt = "看一下你记住了哪些学习偏好"
+    with pytest.raises(asyncio.CancelledError):
+        await runner.process_message(web(owner, "read", prompt))
+    assert first.call_count == 1
+    store = session_store_for(runner.partner_id, owner)
+    assert not store.messages("web:main")
+
+    monkeypatch.setattr(module_service, "_scheduler", recovered)
+    retry = model(tool_round("partner_read"), [{"content": "查过了", "finish_reason": "stop"}])
+    [result] = await recovered.tick()
+    assert result.status == "delivered"
+    assert recovered.queue.get(result.event_id)["attempts"] == 2
+    assert not any(m["role"] == "tool" for m in retry.calls[0]["messages"])
+    assert any(m["role"] == "tool" for m in retry.calls[1]["messages"])
+    assert [item["content"] for item in store.messages("web:main")] == [prompt, "查过了"]
 
 
 @pytest.mark.asyncio
