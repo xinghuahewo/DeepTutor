@@ -17,6 +17,7 @@ export async function getPartnerWorkspaces(
 }
 
 export interface PartnerInfo {
+  is_companion?: boolean;
   partner_id: string;
   name: string;
   description: string;

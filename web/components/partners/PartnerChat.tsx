@@ -29,6 +29,7 @@ import {
 import { freshPartnerSessionKey } from "@/lib/partner-session";
 import { displaySessionTitle } from "@/lib/session-title";
 import { createPartnerDraftPublisher } from "@/lib/partner-chat-draft";
+import { randomUuid } from "@/lib/random-uuid";
 import { ReconnectingWebSocket } from "@/lib/reconnecting-websocket";
 import type { ExportableMessage } from "@/lib/chat-export";
 import type { StreamEvent } from "@/features/chat/model/protocol";
@@ -67,6 +68,7 @@ interface ChatMsg {
   scheduledTrigger?: boolean;
   scheduledDescription?: string;
   scheduledJobId?: string;
+  deliveryId?: string;
   messageTime?: string;
 }
 
@@ -279,6 +281,8 @@ function normalizeHistoryMessages(history: PartnerHistoryMessage[]): ChatMsg[] {
       content: message.sender_id === "cron" && message.role === "user" ? "" : message.content,
       scheduledDescription: scheduledDescription(message),
       messageTime: message.timestamp,
+      deliveryId: message.metadata?.proactive && typeof message.metadata.message_id === "string"
+        ? message.metadata.message_id : undefined,
       scheduledJobId: typeof message.metadata?.scheduled_job_id === "string" ? message.metadata.scheduled_job_id : undefined,
       scheduledTrigger: message.role === "user" && message.sender_id === "cron",
       activityId:
@@ -373,6 +377,8 @@ export default function PartnerChat({
   onSessionKeyChange,
   onToast,
   onMessagesChange,
+  unreadMessageId,
+  onDeliveryRead,
   onRuntimeReady,
   onBusyChange,
   switchingSession = false,
@@ -398,6 +404,8 @@ export default function PartnerChat({
   /** Lifts the settled conversation up so the page header can export it.
    *  Fires only on discrete message events (send / turn done / clear), not
    *  per streamed token — the live `draft` is intentionally excluded. */
+  unreadMessageId?: string | null;
+  onDeliveryRead?: (messageId: string) => void;
   onMessagesChange?: (messages: ExportableMessage[]) => void;
   /** The socket sends ready only after the on-demand partner runtime exists. */
   onRuntimeReady?: () => void;
@@ -433,6 +441,8 @@ export default function PartnerChat({
   } | null>(null);
   const orphanPendingRef = useRef(false);
   const acceptedRef = useRef(false);
+  const [canSteer, setCanSteer] = useState(false);
+  const reconcileTurnRef = useRef(false);
   const [streaming, setStreaming] = useState(false);
   const streamingRef = useRef(streaming);
   streamingRef.current = streaming;
@@ -523,6 +533,7 @@ export default function PartnerChat({
     historyReadyRef.current = false;
     attachedRef.current = false;
     acceptedRef.current = false;
+    reconcileTurnRef.current = false;
     loadedTotalRef.current = 0;
     oldestIndexRef.current = 0;
     setMessages([]);
@@ -584,7 +595,7 @@ export default function PartnerChat({
 
   const refreshSharedHistory = useCallback(async () => {
     if (
-      !sharedAcrossBrowsers ||
+      (!sharedAcrossBrowsers && !reconcileTurnRef.current) ||
       streaming ||
       draft ||
       externalDrafts.length > 0 ||
@@ -627,6 +638,7 @@ export default function PartnerChat({
               ...current.filter((message) => message.error),
             ],
       );
+      reconcileTurnRef.current = false;
       setOlderBefore(before);
       loadedTotalRef.current = latest.total;
       oldestIndexRef.current = firstIndex;
@@ -638,8 +650,11 @@ export default function PartnerChat({
   }, [sharedAcrossBrowsers, streaming, draft, externalDrafts.length, historyLoadedKey, sessionKey, partnerId]);
 
   useEffect(() => {
-    if (!sharedAcrossBrowsers) return;
+    // A late followup may start a second turn. Restore the recorded order
+    // once the stream has finished, including on a reattached socket.
+    if (!sharedAcrossBrowsers && !reconcileTurnRef.current) return;
     const refresh = () => void refreshSharedHistory();
+    if (reconcileTurnRef.current) refresh();
     const timer = window.setInterval(refresh, 15_000);
     window.addEventListener("focus", refresh);
     document.addEventListener("visibilitychange", refresh);
@@ -681,6 +696,8 @@ export default function PartnerChat({
         activity_id?: string;
         channel?: string;
         external?: boolean;
+        supports_steering?: boolean;
+        refresh_history?: boolean;
         scheduled_trigger?: boolean;
         scheduled_description?: string;
         scheduled_job_id?: string;
@@ -691,6 +708,7 @@ export default function PartnerChat({
         return;
       }
       if (data.type === "ready") {
+        setCanSteer(data.supports_steering === true);
         setConnected(true);
         onRuntimeReady?.();
         tryAttach();
@@ -877,6 +895,7 @@ export default function PartnerChat({
         ]);
         publishNow();
       } else if (data.type === "done") {
+        if (data.refresh_history) reconcileTurnRef.current = true;
         pendingSendRef.current = null;
         acceptedRef.current = false;
         orphanPendingRef.current = false;
@@ -984,6 +1003,17 @@ export default function PartnerChat({
       if (connectionRef.current === connection) connectionRef.current = null;
     };
   }, [onRuntimeReady, onSelectionStale, onToast, partnerId, t, tryAttach]);
+
+  useEffect(() => {
+    if (!unreadMessageId || !onDeliveryRead || historyLoadedKey !== sessionKey ||
+      !messages.some((message) => message.deliveryId === unreadMessageId)) return;
+    const acknowledge = () => {
+      if (document.visibilityState === "visible") onDeliveryRead(unreadMessageId);
+    };
+    acknowledge();
+    document.addEventListener("visibilitychange", acknowledge);
+    return () => document.removeEventListener("visibilitychange", acknowledge);
+  }, [messages, historyLoadedKey, sessionKey, unreadMessageId, onDeliveryRead]);
 
   // Report the settled transcript to the parent for header export controls.
   useEffect(() => {
@@ -1170,7 +1200,8 @@ export default function PartnerChat({
 
   const handleSend = useCallback(
     (content: string, attachments: PartnerPendingAttachment[]): boolean | "handled" => {
-      if (streaming || reconciling || commandBusyRef.current || !connected || switchingSession || historyLoadedKey !== sessionKey) return false;
+      if (streaming && (!canSteer || attachments.length > 0 || content.trimStart().startsWith("/"))) return false;
+      if (reconciling || commandBusyRef.current || !connected || switchingSession || historyLoadedKey !== sessionKey) return false;
 
       // A new user-authored turn explicitly returns to live-follow mode.
       // During the answer, the shared hook releases that mode as soon as the
@@ -1198,6 +1229,7 @@ export default function PartnerChat({
       const sent = connectionRef.current?.send(
         JSON.stringify({
           content: visibleContent,
+          client_submission_id: canSteer ? randomUuid() : undefined,
           session_key: sessionKey,
           attachments: attachments.map((item) => ({
             type: item.type,
@@ -1209,14 +1241,20 @@ export default function PartnerChat({
       );
       if (!sent) return false;
       const optimisticId = ++nextSendIdRef.current;
-      acceptedRef.current = false;
-      pendingSendRef.current = {
-        id: optimisticId,
-        content,
-        attachments: [...attachments],
-        visibleContent,
-        baselineTotal: loadedTotalRef.current,
-      };
+      if (streaming) {
+        reconcileTurnRef.current = true;
+      } else {
+        acceptedRef.current = false;
+        pendingSendRef.current = {
+          id: optimisticId,
+          content,
+          attachments: [...attachments],
+          visibleContent,
+          baselineTotal: loadedTotalRef.current,
+        };
+        setDraft({ events: [], content: "" });
+        setStreaming(true);
+      }
       setMessages((msgs) => [
         ...msgs,
         {
@@ -1226,14 +1264,13 @@ export default function PartnerChat({
           optimisticId,
         },
       ]);
-      setDraft({ events: [], content: "" });
-      setStreaming(true);
       scrollToBottom("instant");
       return true;
     },
     [
       sessionKey,
       connected,
+      canSteer,
       streaming,
       reconciling,
       switchingSession,
@@ -1279,9 +1316,9 @@ export default function PartnerChat({
                 {partnerName}
               </p>
               <p className="mt-1 max-w-sm text-[12.5px] text-[var(--muted-foreground)]">
-                {t(
-                  "Say hello — channels are optional, and any connected channel shares this partner's memory.",
-                )}
+                {sessionKey === "companion:main"
+                  ? t("Try asking me to send you a practice question every evening at eight.")
+                  : t("Say hello — channels are optional, and any connected channel shares this partner's memory.")}
               </p>
             </div>
           </div>
@@ -1444,6 +1481,7 @@ export default function PartnerChat({
           onSend={handleSend}
           onStop={sendStop}
           streaming={streaming}
+          canSteer={canSteer}
           disabled={!connected || reconciling || commandBusy || switchingSession || historyLoadedKey !== sessionKey}
           restoreDraft={restoreDraft ?? undefined}
         />

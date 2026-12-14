@@ -78,7 +78,7 @@ candidate = await runner.run_proactive(trigger, is_current=is_current, snapshot=
 ```
 
 - [verified_brief](../../../deeptutor/services/partners/proactive.py) 根据账户查询约定，核对学伴、状态、触发类型、内容、计划时刻和事件标识。一次性约定入队后状态已变为 `done`，所以同时接受刚触发的时刻和下一次计划时刻。缺省快照由 [get_learning_snapshot](../../../deeptutor/services/companion/snapshot.py) 读取。
-- 本轮读取 `companion:main` 的可见前文。简报用用户时区表达约定时间，学习快照通过 `runtime_snapshot` 提供。仅有错因“把非零行数当成秩”时，可以给出行向量相关的矩阵，等用户尝试后再讲原因。没有相关记录时，按主题出一道基础题。
+- 约定到期时，简报提供用户约定的事项和当地时间，`runtime_snapshot` 提供最新学习快照。学伴结合这些信息决定如何执行，例如从“把非零行数当成秩”这一错因出发，给出行向量相关的矩阵。用户接着作答时再加载 `companion:main` 的可见前文。
 - 用户提问沿用 [compose_enabled_tools](../../../deeptutor/agents/_shared/tool_composition.py) 的工具开关、权限及 Partner 记忆工具。主动执行使用单独的工具注册表，只挂载 `partner_read`。无约定标识的内部 `custom` 检查额外挂载 [stay_quiet](../../../deeptutor/capabilities/partner/tools.py)，用来验证可选联系。该入口只供服务端调用。
 - 人格、讲题方式和主动简报由[中文提示词](../../../deeptutor/capabilities/partner/prompts/zh/personal_agent.yaml)与[英文提示词](../../../deeptutor/capabilities/partner/prompts/en/personal_agent.yaml)共同维护。Chat 提供通用协议。
 
